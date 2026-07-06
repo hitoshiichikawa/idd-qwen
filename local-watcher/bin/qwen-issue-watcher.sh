@@ -330,24 +330,33 @@ _idd_run_processor() {
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# PreToolUse Guard Hook 配線（idd-claude #294 / M6-4 で本体移植予定）
+# PreToolUse Guard Hook 配線（idd-claude #294 / Issue #56 で本体移植済み）
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# guard-hook.sh の関数（gh_is_enabled / gh_preflight / gh_build_args）を呼び、opt-in 時のみ
-# qwen CLI 起動時に注入する `CLAUDE_HOOK_ARGS` グローバル配列を構築する。opt-out 時は空配列。
-# M1-3 適応: guard-hook.sh は OPTIONAL（未移植）。未ロード時は配線を skip し、空配列だけ定義する
-#   （下流 qwen 起動箇所はいずれも未移植モジュール側にあるため、本体では展開されない）。
-# 注: 変数名 CLAUDE_HOOK_ARGS は idd-claude と同一で温存する（watcher-config.sh の
-#   IDD_CLAUDE_HOOKS_* 温存方針と整合。M6-4 で必要ならリネームを別途検討）。
-# shellcheck disable=SC2034  # 下流 qwen 起動箇所（未移植モジュール）が展開する
+# guard-hook.sh の関数（gh_is_enabled / gh_preflight / gh_inject_settings / gh_build_args）を
+# 呼ぶ。opt-in 時は preflight ゲート通過後、guard hooks を user-scope settings
+# （~/.qwen/settings.json）の `"hooks"` キーへ冪等マージ注入する。
+# Qwen 適応（Issue #56）: Qwen Code には `claude --settings <file>` 相当の CLI フラグが存在
+#   しないため、CLI 引数（CLAUDE_HOOK_ARGS）での注入は行わず settings ファイルマージで注入
+#   する。CLAUDE_HOOK_ARGS は gh_build_args により opt-in / opt-out いずれでも空配列となり、
+#   下流 qwen 起動 callsite には不正な --settings を渡さない（空展開）。
+# 注: 変数名 CLAUDE_HOOK_ARGS / IDD_CLAUDE_HOOKS_* は idd-claude パリティで温存
+#   （Issue #56 リネーム判断: 据置。CLAUDE_HOOK_ARGS は本体 + 8 モジュール + 3 driver が
+#   同名参照するため一貫リネームは M6-4 スコープ外 + 21 driver 回帰リスク）。
+# guard-hook.sh 未ロード時（OPTIONAL 不在の隔離テスト等）は配線を skip し空配列だけ定義する。
+# shellcheck disable=SC2034  # 下流 qwen 起動箇所が展開する
 CLAUDE_HOOK_ARGS=()
 if [ -n "${IDD_MODULE_LOADED[guard-hook.sh]:-}" ]; then
   if gh_is_enabled; then
     gh_preflight || exit $?
     export IDD_HOOK_BASE_BRANCH="$BASE_BRANCH"
+    # Qwen 適応: guard hooks を user-scope settings の "hooks" キーへ注入（移植戦略 §2 /
+    # Issue #56）。注入失敗は fail-open（WARN のみ・watcher は継続）。注入先は env で override 可。
+    gh_inject_settings "${IDD_QWEN_USER_SETTINGS:-$HOME/.qwen/settings.json}" \
+      || gh_warn "guard hooks の settings 注入に失敗（guard 未適用のまま継続）"
   fi
   gh_build_args
 else
-  cu_warn "phase skip: guard hook 配線（モジュール guard-hook.sh 未配置 / 後続 Issue M6-4 で有効化）"
+  cu_warn "phase skip: guard hook 配線（モジュール guard-hook.sh 未配置）"
 fi
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
