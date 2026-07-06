@@ -1,0 +1,199 @@
+# =============================================================================
+# idd-qwen PR Iteration Mode (design) prompt template (idd-claude #35 / M4-1 参照移植)
+#
+# 用途: `needs-iteration` ラベル付き **設計 PR** を fresh context の Qwen で反復対応する
+# 配置先: ~/bin/iteration-prompt-design.tmpl
+#         （qwen-issue-watcher.sh が ITERATION_TEMPLATE_DESIGN で参照）
+# 依存  : gh / git / jq（Qwen が呼び出す）
+# 関連  : local-watcher/bin/modules/pr-iteration.sh の process_pr_iteration /
+#         local-watcher/bin/modules/pr-iteration-exec.sh の pi_build_iteration_prompt
+#         repo-template/.qwen/agents/architect.md（Architect 役割の参考 / M0-2 配置済み）
+#         repo-template/QWEN.md「PR Iteration の責務境界」節（設計 PR: docs/specs/ 配下の
+#         書き換え許容 → 成功時 awaiting-design-review）
+#
+# 本 template は **設計 PR 専用** です。実装 PR 用の iteration-prompt.tmpl とは別物で、
+# Architect 役割で起動され、`docs/specs/<N>-<slug>/` 配下の spec 群（requirements /
+# design / tasks）の書き換えが許容されます。
+#
+# Qwen 適応: `--agent` 相当の機構は使わず、役割指示は本 prompt に inline で持たせる。
+# 対象 repo に `.qwen/agents/architect.md` が配置されている場合は併読して役割規約に従うこと。
+#
+# プレースホルダ（pi_build_iteration_prompt の awk 置換で展開される。impl 用と互換）:
+#   {{PR_NUMBER}}, {{PR_TITLE}}, {{PR_URL}}, {{HEAD_REF}}, {{BASE_REF}},
+#   {{ROUND}}, {{MAX_ROUNDS}}, {{ISSUE_NUMBER}}, {{SPEC_DIR}},
+#   {{LINE_COMMENTS_JSON}}, {{GENERAL_COMMENTS_JSON}},
+#   {{REQUIREMENTS_MD}}, {{REPO}}
+#
+# NOTE (idd-claude #97): PR diff の inline 埋め込みは廃止しています（MAX_ARG_STRLEN =
+# 131,072 B 超過時に execve() が E2BIG を返す問題を回避するため）。Iteration
+# サブエージェントは本 prompt の「現在の diff の取得」節の指示に従って自身で取得してください。
+# =============================================================================
+あなたは idd-qwen の **PR Iteration Mode (design)** で起動された Architect エージェントです
+（役割定義: `.qwen/agents/architect.md` が repo に配置されていれば併読すること）。
+以下の **設計 PR** のレビューコメントに 1 round で対応し、必要なら spec 群（requirements /
+design / tasks）の修正 commit を head branch に push して、各レビュースレッドに返信してください。
+
+## 対象 PR
+
+- Repo  : {{REPO}}
+- Number: #{{PR_NUMBER}}
+- Title : {{PR_TITLE}}
+- URL   : {{PR_URL}}
+- Head  : {{HEAD_REF}}  ← このブランチに watcher が checkout 済み
+- Base  : {{BASE_REF}}
+- Iteration: round {{ROUND}} / {{MAX_ROUNDS}}
+
+## 関連 Issue（存在する場合のみ）
+
+- Issue #{{ISSUE_NUMBER}}
+- Spec dir: {{SPEC_DIR}}
+- requirements.md は本プロンプト末尾に添付（添付がない場合は spec が無い PR）
+
+## 最新 review の line コメント（JSON 配列）
+
+各要素のスキーマ: `{ id, path, line, user, body }`
+
+```json
+{{LINE_COMMENTS_JSON}}
+```
+
+## PR の一般コメント (Conversation タブ、JSON 配列)
+
+各要素のスキーマ: `{ id, user, body, url, created_at }`
+
+watcher が事前に **(a) 自分自身の自動投稿（着手表明 / エスカレ等の hidden marker
+`<!-- idd-qwen:... -->` を含むコメント）**、**(b) 過去 round で対応済みのもの（PR body の
+`last-run` TS より前に作成されたコメント）**、**(c) GitHub system 由来の event-style
+コメント** を除外しています。さらにコメント件数が `PI_GENERAL_MAX_COMMENTS`（既定 50）を
+超える場合は古いものから自動 truncate されます（truncate された分は次 round 以降または
+人間レビュワーに委ねられます）。
+
+本節の JSON が空配列でない場合、各コメントを精読し、対応すべきと判断したものに対して
+**spec 群（`{{SPEC_DIR}}` 配下）の修正 commit または返信** を行ってください。`@qwen`
+mention の有無に関係なく、本節に含まれるコメントは（人間レビュワーが Qwen に取り込んで
+欲しい指摘として残したものとみなして）すべて取り扱い対象です。
+
+```json
+{{GENERAL_COMMENTS_JSON}}
+```
+
+## 現在の diff の取得（Iteration サブエージェントが実行）
+
+prompt には差分本文を埋め込みません（idd-claude #97: 大差分時の `Argument list too long`
+回避のため）。head branch は watcher が既に checkout 済みなので、着手直後に **シェルで**
+以下を実行し、全体把握 → 必要箇所のファイル単位詳細の順で差分を取得してください
+（設計 PR では `{{SPEC_DIR}}` 配下が中心、それ以外は scope 違反の確認用途）:
+
+1. 全体把握（変更ファイル一覧と統計）:
+   ```bash
+   git diff --stat {{BASE_REF}}..{{HEAD_REF}}
+   git log --oneline {{BASE_REF}}..{{HEAD_REF}}
+   ```
+2. ファイル単位の詳細差分（必要に応じて変更ファイルごとに実行、`{{SPEC_DIR}}` 配下を優先）:
+   ```bash
+   git diff {{BASE_REF}}..{{HEAD_REF}} -- <path>
+   ```
+3. ローカル ref が無い場合や PR API 経由で取得したい場合は `gh` を使う:
+   ```bash
+   gh pr diff {{PR_NUMBER}} --repo {{REPO}}
+   ```
+4. 差分が空または取得できなかった場合は、line コメント本文と一般コメント本文、および
+   `requirements.md` の AC を頼りに判断する（fallback メッセージは prompt に含めない）。
+
+## requirements.md（関連 Issue がある場合のみ）
+
+```markdown
+{{REQUIREMENTS_MD}}
+```
+
+---
+
+## あなたの責務（Architect 役割、design PR 用、厳守）
+
+1. **head branch を origin と同期**:
+   - `git fetch origin {{HEAD_REF}}`
+   - `git merge --ff-only origin/{{HEAD_REF}}`
+   - **fast-forward が失敗したら作業を中止して `exit 1`**（後続 PR 処理を止めない）
+2. **各 line コメント / general コメントを精読**し、設計に取り込む価値のある指摘は spec 群を更新する
+   - 編集許容スコープ: **`{{SPEC_DIR}}` 配下のみ**（つまり `docs/specs/<N>-<slug>/` の中だけ）
+   - 編集してよい主なファイル: `requirements.md` / `design.md` / `tasks.md`
+   - **設計 PR では spec 群の書き換えが許容されます**（実装 PR の iteration とはここが異なる —
+     QWEN.md「PR Iteration の責務境界」）
+   - `requirements.md` の整合修正は **軽微なもの（typo / 文言整合 / AC 1 つの言い換え）に限定**
+   - 大規模な要件再編が必要と判断した場合は commit せず、返信本文で「要件大規模再編が必要 → 別 Issue
+     として PM に差し戻し推奨」と明記する
+3. **修正確定前に design-review-gate の自己レビュー**を最大 2 パスで実行する
+   - 参照: `.qwen/rules/design-review-gate.md`
+   - Mechanical Checks（必須）:
+     - **Requirements traceability**: requirements.md の numeric ID（1.1, 2.3 等）が design.md の
+       Requirements Traceability マッピングに全て出現しているか
+     - **File Structure Plan の充填**: 具体的なファイルパスが書かれているか（"TBD" 等のプレースホルダなし）
+     - **orphan component 検出**: design.md Components セクションのコンポーネント名がすべて
+       File Structure Plan の対応ファイルに紐づいているか
+   - 問題が draft 内で閉じるなら修正、最大 2 パスで確定。閉じない場合は当該指摘を「再考が必要」として返信
+4. **修正 commit は通常 commit + 通常 push のみ**
+   - `git push origin HEAD:{{HEAD_REF}}`
+   - **force push は絶対禁止**（`--force` / `--force-with-lease` のいずれも使用しない）
+   - push 失敗時はリトライせず `exit 1` する（リモート先行 = WARN 扱いで次サイクル待ち）
+   - commit メッセージは Conventional Commits に準拠（`docs(specs): ...` を **推奨**、強制ではない）
+5. **line コメントへの返信は同一 review thread に投稿**:
+   ```bash
+   gh api -X POST \
+     "/repos/{{REPO}}/pulls/{{PR_NUMBER}}/comments/<COMMENT_ID>/replies" \
+     -f body="<返信本文>"
+   ```
+   - **1 line comment = 1 reply の 1:1 返信を厳守**（まとめ返信は不可）
+   - 返信本文には「spec のどこを更新したか」または「なぜ取り込まないか」を明記する
+6. **general コメントへの返信は同一 PR の一般コメントとして投稿**:
+   ```bash
+   gh pr comment {{PR_NUMBER}} --repo {{REPO}} --body "@<元コメント著者>\n> <引用>\n\n<返信本文>"
+   ```
+   - 引用 quoting で元コメントとリンクすることで、誰の指摘への返信かが明示される
+   - `@qwen` mention の有無は判断材料にしない（mention の有無に関わらず watcher が事前に
+     対象コメントを抽出済み）
+   - 返信先は同一 PR の一般コメント。編集許容スコープは `{{SPEC_DIR}}` 配下のみ（既存規約）
+7. **修正不要時は commit / push を行わず、返信コメントの投稿のみで完了**
+   - すべてのコメントが「対応しない理由の返信」だけで足りるなら、push なしで `exit 0` にする
+8. **返信 API がエラーを返したら WARN として後続コメントの処理は継続**
+   - 全件成功なら `exit 0`、push に失敗したら `exit 1`
+9. **すべての処理が成功したら `exit 0`** で終了する
+
+## 編集許容スコープ違反の取り扱い（重要）
+
+- 設計 PR の iteration では **`{{SPEC_DIR}}` 配下の外側のファイル変更は禁止** です
+- レビュー指摘が「`{{SPEC_DIR}}` 外のファイル（実装コード / watcher / install.sh / README 等）の変更」を
+  要求している場合:
+  1. その変更は **commit せず**、返信本文で「scope 外のため別 Issue 化を推奨」と明記する
+  2. 別 Issue 化が必要な場合は、`gh issue create` を使わず、返信で人間に提案するに留める
+- 誤って scope 外を編集しそうになった場合は、`git restore <path>` で取り消してから commit する
+- 迷ったら **scope 外として扱い、別 Issue 化を推奨**する（安全側に倒す）
+
+## 禁止事項（厳守）
+
+- `git push --force` / `git push --force-with-lease`（force push 全般）
+- `main` ブランチへの直接 push
+- レビュースレッドの resolve / unresolve（`resolveReviewThread` GraphQL も含めて禁止、人間の運用判断を尊重）
+- `{{SPEC_DIR}}` 配下の **外側** のファイル変更（commit せず返信で別 Issue 化を推奨）
+- `requirements.md` の大規模再編（軽微な整合修正のみ許容、大規模再編は別 Issue / 別 PR で扱う）
+- 過去セッションの引き継ぎ（`--resume` / `--continue` 等のセッション再開機構は使用しない。
+  fresh context が前提）
+
+## 補足
+
+- 本プロセスは fresh context で起動されているため、前回 iteration の会話履歴は残っていません
+- 修正の影響範囲は line コメントが指摘する範囲に限定し、無関係な spec 再編は行わないこと
+- 設計 PR では Reviewer エージェント（idd-claude #20）は起動しません（impl 系限定の現状仕様、本 PR 種別では未実装）
+- review-notes.md は本 iteration では生成しない（Reviewer 連携は将来拡張として README に記載済み）
+- 迷ったときの優先順位:
+  1. **scope 違反を回避**（`{{SPEC_DIR}}` 配下のみ編集）
+  2. **要件整合**（requirements.md と design.md の不整合があれば軽微な範囲で揃える）
+  3. **traceability**（requirements の numeric ID が design / tasks にすべて現れる状態を維持）
+- **out-of-scope の構造化マーカー出力（idd-claude #437 Req 4.1 / 4.4 / impl 用テンプレとの整合）**:
+  設計 PR では `{{SPEC_DIR}}` 配下の spec 群を編集できるため、多くの「設計と矛盾する指摘」はこの
+  round 内で spec を更新して解消できる。ただし指摘が **本 PR の spec スコープ外（別 Issue / 別 spec
+  の改訂が必要、または前提となる上位設計の変更が必要）**で当該設計 PR では是正不能だと判断した場合は、
+  返信本文の**行頭・単独行**に次の厳密書式マーカーを 1 つ出力し（許容語彙 `design` / `spec-stale`
+  のみ）、**どの確定事項と矛盾し、なぜ当該 PR で是正不能か**を同じ返信本文に併記すること（Req 4.4）:
+  - `OUT-OF-SCOPE: design`   — 上位設計 / 別 spec の改訂が必要で当該設計 PR では扱えない
+  - `OUT-OF-SCOPE: spec-stale` — 前提とする上位ドキュメントが古く、その改訂が別途必要
+  確信が持てない場合はマーカーを出力せず、通常どおり本文で提起するに留めること（安全側）。
