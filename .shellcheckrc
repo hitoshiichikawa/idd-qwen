@@ -1,0 +1,18 @@
+# idd-qwen shellcheck 設定（idd-claude .shellcheckrc の参照移植 / docs/porting/strategy.md）
+#
+# QWEN.md / CLAUDE.md「テスト・検証 / 静的解析」の基準は **warning ゼロ（info は許容）**。
+# 以下の info 級 false-positive / accepted baseline を抑止し、素の `shellcheck` が
+# プロジェクトの bar を反映するようにする。
+#
+# - SC2317: Command appears to be unreachable — 間接呼び出し（module 側 processor から
+#           呼ばれる本体残置 helper: full_auto_enabled / parse_review_result /
+#           extract_review_result_token や、trap 経由・遅延束縛で呼ばれる dispatcher 系関数）の
+#           false-positive。qwen-issue-watcher.sh は top-level に exit フローを持つため
+#           shellcheck の到達性解析がこれらを「未到達」と誤検知する（実際は module ロード後に
+#           呼ばれる）。idd-claude でも accepted baseline として同一 disable を採用している。
+# - SC2012: Use find instead of ls — 既存実装で許容している info 級スタイル指摘（将来 ls を
+#           使う移植モジュール向けに idd-claude と同じ baseline を保持する）。
+#
+# 注: warning / error 級は引き続き検出される（severity を下げているわけではなく、
+#     accepted な info 2 種のみを個別 disable している）。
+disable=SC2317,SC2012
