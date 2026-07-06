@@ -1,0 +1,122 @@
+name: CI
+
+# idd-qwen CI（Issue #58 / M7-2）
+#
+# 2 ジョブ構成:
+#   1. shellcheck — リポジトリ内の全 .sh を静的解析し、warning / error ゼロを強制する
+#      （info は許容 = QWEN.md / CLAUDE.md「静的解析」の bar。.shellcheckrc で accepted な
+#      info 2 種 <SC2317 / SC2012> を個別 disable 済み）。shellcheck は公式バイナリを
+#      バージョン固定してローカル検証（0.10.0）と CI を一致させる（ubuntu-latest の
+#      プリインストール版はバージョンが drift しうるため）。
+#   2. tests — tests/**/*driver*.sh を全件実行する。全 driver は fake CLI（PATH shadowing）+
+#      fixture 完結で、qwen CLI / 実 API を一切呼ばない。1 つでも fail なら CI 全体を fail。
+#
+# トリガー: main への push と、全 pull_request。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 読み取り専用で十分（コメント投稿・ラベル操作などは行わない）。
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # mapfile 等の bash 機能と pipefail を使うため bash を明示する。
+    shell: bash
+
+# 同一 ref の連続 push で古い実行をキャンセルして無駄な CI 消費を抑える。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    name: shellcheck (warning-zero)
+    runs-on: ubuntu-latest
+    env:
+      # ローカル検証済みバージョンに固定（local == CI）。更新時はローカル shellcheck も揃える。
+      SHELLCHECK_VERSION: v0.10.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned shellcheck
+        run: |
+          set -euo pipefail
+          url="https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "downloading $url"
+          curl -fsSL "$url" -o /tmp/shellcheck.tar.xz
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
+          installed="$(shellcheck --version | awk '/^version:/ {print "v"$2}')"
+          echo "installed shellcheck ${installed}"
+          if [ "$installed" != "$SHELLCHECK_VERSION" ]; then
+            echo "ERROR: expected shellcheck ${SHELLCHECK_VERSION} but got ${installed}" >&2
+            exit 1
+          fi
+
+      - name: Run shellcheck on all shell scripts
+        run: |
+          set -euo pipefail
+          # リポジトリ内の全 .sh を列挙（local-watcher/ / tests/ / setup.sh / install.sh /
+          # install-lib.sh / repo-template/.github/scripts/ を含む）。
+          mapfile -t files < <(find . -path ./.git -prune -o -name '*.sh' -print | sort)
+          echo "checking ${#files[@]} shell scripts:"
+          printf '  %s\n' "${files[@]}"
+          # repo root から実行するため .shellcheckrc が自動適用される。
+          # --severity=warning: warning / error のみで fail（info は許容 = プロジェクト bar）。
+          shellcheck --severity=warning "${files[@]}"
+          echo "shellcheck: 0 warnings/errors"
+
+  tests:
+    name: test drivers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure git identity (throwaway repos)
+        run: |
+          set -euo pipefail
+          # 一部 driver は使い捨て repo を git init して commit/push するため、
+          # グローバルな identity と既定ブランチ名を用意しておく（driver 側でも都度
+          # -c user.* を渡すものが多いが、防御的に global にも設定する）。
+          git config --global user.email "ci@idd-qwen.invalid"
+          git config --global user.name "idd-qwen CI"
+          git config --global init.defaultBranch main
+
+      - name: Run all test drivers
+        run: |
+          set -uo pipefail
+          # tests/**/*driver*.sh を全件収集して実行する。全 driver は fake CLI + fixture
+          # 完結（qwen CLI / 実 API 不要）。
+          mapfile -t drivers < <(find tests -name '*driver*.sh' -type f | sort)
+          echo "discovered ${#drivers[@]} drivers"
+          pass=0
+          fail=0
+          failed=()
+          for d in "${drivers[@]}"; do
+            echo "::group::${d}"
+            if bash "$d"; then
+              pass=$((pass + 1))
+              echo "::endgroup::"
+              echo "PASS  $d"
+            else
+              rc=$?
+              fail=$((fail + 1))
+              failed+=("$d (rc=$rc)")
+              echo "::endgroup::"
+              echo "::error file=${d}::driver failed (rc=$rc)"
+            fi
+          done
+          echo "==================================================="
+          echo "SUMMARY: pass=${pass} fail=${fail} total=${#drivers[@]}"
+          if [ "$fail" -gt 0 ]; then
+            printf 'FAILED DRIVERS:\n'
+            printf '  %s\n' "${failed[@]}"
+            exit 1
+          fi
+          echo "all drivers passed"
