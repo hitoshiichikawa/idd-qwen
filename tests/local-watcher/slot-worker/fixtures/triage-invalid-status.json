@@ -1,0 +1,8 @@
+{
+  "status": "maybe-later",
+  "needs_architect": false,
+  "architect_reason": "n/a",
+  "rationale": "status enum を逸脱した値",
+  "decisions": [],
+  "edit_paths": []
+}
