@@ -481,18 +481,36 @@ PR_ITERATION_DESIGN_HEAD_PATTERN="${PR_ITERATION_DESIGN_HEAD_PATTERN:-^qwen/issu
 ITERATION_TEMPLATE_DESIGN="${ITERATION_TEMPLATE_DESIGN:-$HOME/bin/iteration-prompt-design.tmpl}"
 
 # ─── PR Reviewer Processor 設定 (idd-claude #261) ───
-# 外部 AI レビューツール（codex / antigravity (バイナリ名 agy)）に open PR を
-# 自動レビューさせ、結果を PR コメントとして残し、修正要求の VERDICT を検出したら
+# open PR を自動レビューさせ、結果を PR コメントとして残し、修正要求の VERDICT を検出したら
 # needs-iteration ラベルを付与して既存 PR Iteration Processor (#26) へ接続する。
 # **完全な opt-in**（NFR 1.1）。PR_REVIEWER_ENABLED=true 厳密一致以外は env を読みもせず
 # process_pr_reviewer が早期 return するため、未設定環境では本機能導入前と挙動が等価。
-# 関数本体は modules/pr-reviewer.sh、ロガー pr_log / pr_warn / pr_error は core_utils.sh。
-# codex / antigravity は Qwen とは無関係の外部ツールのため、コマンドテンプレートは
-# 移植元のまま変更しない（Qwen 適応の対象外）。
+# 関数本体は modules/pr-reviewer*.sh、ロガー pr_log / pr_warn / pr_error は core_utils.sh。
+#
+# Qwen 適応（M4-2 / 本 Issue 最大の判断点 / 移植戦略 §3）: idd-claude は外部ツール
+# （codex / antigravity）でレビューする設計だったが、idd-qwen では **既定レビュアーを qwen
+# 自身（別モデル / 別セッション）に変更** する。PR_REVIEWER_TOOL 未指定 かつ codex/antigravity
+# alias 未設定のとき、pr_resolve_tool は既定で `qwen` を採用し、core_utils.sh の qwen_run_stage
+# 経由でレビューを実行する（下記 PR_REVIEWER_MODEL / PR_REVIEWER_WALL_TIME でモデル・壁時間を
+# 指定）。外部ツール（codex / antigravity）経路は `PR_REVIEWER_TOOL=codex` 等 or alias で
+# opt-in 温存し、そのコマンドテンプレートは移植元のまま変更しない（Qwen 適応の対象外）。
 PR_REVIEWER_ENABLED="${PR_REVIEWER_ENABLED:-false}"
-# 使用ツール選択（canonical 単一値）。codex / antigravity のいずれか。空なら下の
-# *_ENABLED alias で解決する（Decision 1 の解決順序）。
+# 使用ツール選択（canonical 単一値）。qwen（既定） / codex / antigravity / none のいずれか。
+# 空なら下の *_ENABLED alias で解決し、alias も未設定なら **既定 qwen** を採用する
+# （Qwen 適応 / pr_resolve_tool Step 3）。`none` を明示すると従来どおり skip（rc=2）できる。
 PR_REVIEWER_TOOL="${PR_REVIEWER_TOOL:-}"
+# 既定 qwen レビュアーが使う Qwen モデル ID（qwen_run_stage の STAGE_MODEL / 移植戦略 §3）。
+# Qwen 適応: idd-claude は既定レビュアーが外部ツールだったため相当変数を持たなかった。
+# レビューは正確性判断の質が検出品質に直結するため、既定で最も強い qwen3-coder-plus を採用する。
+PR_REVIEWER_MODEL="${PR_REVIEWER_MODEL:-qwen3-coder-plus}"
+# 既定 qwen レビュアーの --max-session-turns（qwen_run_stage の STAGE_MAX_TURNS）。
+# 単発レビュー + 差分読み取りの往復を吸収する控えめな既定。
+PR_REVIEWER_MAX_TURNS="${PR_REVIEWER_MAX_TURNS:-30}"
+# Qwen 適応で新設: 既定 qwen レビュアー 1 回あたりのウォールタイム上限（Qwen Code ネイティブ
+# `--max-wall-time` / qwen_run_stage の STAGE_WALL_TIME）。外部ツール経路は下の
+# PR_REVIEWER_EXEC_TIMEOUT（秒 / bash -c 経由 generic timeout）が支配し、本変数は qwen 経路
+# 専用（移植戦略 §3 / Issue #40 Qwen 適応ポイント）。
+PR_REVIEWER_WALL_TIME="${PR_REVIEWER_WALL_TIME:-10m}"
 # 代替指定（alias）。=true 厳密一致のみ有効。両方 true は排他エラー（AC 2.3）。
 PR_REVIEWER_CODEX_ENABLED="${PR_REVIEWER_CODEX_ENABLED:-false}"
 PR_REVIEWER_ANTIGRAVITY_ENABLED="${PR_REVIEWER_ANTIGRAVITY_ENABLED:-false}"
