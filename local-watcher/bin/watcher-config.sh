@@ -1514,6 +1514,13 @@ QUOTA_AWARE_ENABLED="${QUOTA_AWARE_ENABLED:-true}"
 # reset 予定時刻 + 本秒数を経過するまで `needs-quota-wait` を除去しない（NFR 3.3:
 # 同 cron tick 内で付与/除去を往復させない構造的抑止）。
 QUOTA_RESUME_GRACE_SEC="${QUOTA_RESUME_GRACE_SEC:-60}"
+# Qwen 適応で新設（M6-2 / quota-aware.sh）: Qwen / OpenAI 互換 API のレート制限枯渇は多くの
+# 場合 stream-json に reset 時刻を含まない。明示 reset（resetsAt / retry_after 等）を欠く
+# 持続枯渇を検出した場合、`now + 本秒数` を fallback reset epoch とすることで needs-quota-wait
+# ゲート → 自動再開の一巡を成立させる（idd-claude の Claude Max は reset 時刻を明示していた
+# ため本変数を持たなかった）。既定 900 秒（15 分）は「過小 cooldown で即再 pickup し quota を
+# 再燃させない」安全側。quota-aware.sh は本変数未設定 / 非整数 / 0 以下を 900 に正規化する。
+QUOTA_AWARE_DEFAULT_COOLDOWN_SEC="${QUOTA_AWARE_DEFAULT_COOLDOWN_SEC:-900}"
 
 # ─── Phase C: Issue 並列化 (worktree slot + dispatcher, idd-claude #16) ───
 # 入口（auto-dev Issue 処理）の並列度を制御する env var 群。
