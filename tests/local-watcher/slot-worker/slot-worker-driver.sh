@@ -76,7 +76,9 @@ _assert_file_contains() {
   else
     _bad "$label"
     printf '    expected file %s to contain: %q\n' "$file" "$needle" >&2
-    if [ -f "$file" ]; then sed 's/^/      /' "$file" | head -40 >&2; fi
+    # head を先に置き通常ファイルから読ませる（`sed | head -40` は head の早期クローズで
+    # sed が SIGPIPE を受け、pipefail 下で診断出力パス自体が rc=141 abort しうる / #76 と同種）。
+    if [ -f "$file" ]; then head -40 "$file" | sed 's/^/      /' >&2; fi
   fi
 }
 
@@ -497,14 +499,24 @@ rc=$(_run_scenario "$_FIXTURES/triage-valid-ready.json" 1 1)
 _assert_eq "schema-fallback: フォールバック後 rc=0" "0" "$rc"
 _triage_calls=$(grep -c -- "--model triage-model-x" "$SCEN_DIR/qwen.log" || true)
 _assert_eq "schema-fallback: Triage は 2 回起動（schema → plain）" "2" "$_triage_calls"
-_first_call=$(grep -- "--model triage-model-x" "$SCEN_DIR/qwen.log" | head -1)
+# NOTE(#76): `grep ... | head -1` は SIGPIPE flake の温床。head -1 が最初の 1 行を読んだ
+# 時点でパイプ read 端を閉じるため、複数マッチ（ここでは Triage 2 回分の ~10KB 行）を書き込む
+# grep が 2 行目の write でパイプ切断 → SIGPIPE(rc=141) を受ける。driver 全体が `set -euo
+# pipefail` 下のため pipefail が 141 を伝播し、代入失敗 → set -e で driver が rc=141 で abort する。
+# 早期クローズするパイプを避けるため `grep -m1`（最初のマッチで grep 自身が停止）を使う。
+# 出力・rc とも `grep | head -1` と等価（マッチなし時は両者とも rc1）。
+_first_call=$(grep -m1 -- "--model triage-model-x" "$SCEN_DIR/qwen.log")
+# `grep | tail -1` は tail が EOF まで読み切るため grep は閉じたパイプへ write せず SIGPIPE 安全。
 _second_call=$(grep -- "--model triage-model-x" "$SCEN_DIR/qwen.log" | tail -1)
-if printf '%s' "$_first_call" | grep -qF -- "qwen schema=1"; then
+# `printf | grep -qF` も grep -q の早期クローズで書き込み側が SIGPIPE を受けうる（#76 同種）。
+# 固定文字列の部分一致は bash の `[[ == *lit* ]]` と等価（grep -qF と同じ検証能力）なので
+# サブプロセス・パイプを介さず判定し、SIGPIPE 面を排除する。
+if [[ "$_first_call" == *"qwen schema=1"* ]]; then
   _ok "schema-fallback: 1 回目は --json-schema 付き（schema=1）"
 else
   _bad "schema-fallback: 1 回目は --json-schema 付き（schema=1）"
 fi
-if printf '%s' "$_second_call" | grep -qF -- "qwen schema=0"; then
+if [[ "$_second_call" == *"qwen schema=0"* ]]; then
   _ok "schema-fallback: 2 回目は --json-schema なし（schema=0）"
 else
   _bad "schema-fallback: 2 回目は --json-schema なし（schema=0）"
@@ -570,13 +582,14 @@ if [ -f "$_WATCHER_SRC" ] && [ -f "$_CONFIG_SRC" ] && [ -f "$_ENV_LOADER_SRC" ];
     QWEN_FAKE_TRIAGE_JSON="$SCEN_DIR/triage-design.json" \
     bash "$_S5_BIN/qwen-issue-watcher.sh" 2>&1)" || rc=$?
   _assert_eq "dispatcher 統合: watcher exit 0" "0" "$rc"
-  if printf '%s' "$_s5_out" | grep -qF "dispatched #9 -> slot-"; then
+  # 固定文字列部分一致は `[[ == *lit* ]]` で判定（SIGPIPE 面を排除 / #76 同種）。
+  if [[ "$_s5_out" == *"dispatched #9 -> slot-"* ]]; then
     _ok "dispatcher 統合: dispatched #9 -> slot-N ログ"
   else
     _bad "dispatcher 統合: dispatched #9 -> slot-N ログ"
     printf '%s\n' "$_s5_out" | tail -30 | sed 's/^/      /' >&2
   fi
-  if printf '%s' "$_s5_out" | grep -qF "サイクル完了"; then
+  if [[ "$_s5_out" == *"サイクル完了"* ]]; then
     _ok "dispatcher 統合: サイクル完了ログ"
   else
     _bad "dispatcher 統合: サイクル完了ログ"
