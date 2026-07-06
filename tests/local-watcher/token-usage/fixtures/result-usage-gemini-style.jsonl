@@ -1,0 +1,12 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Models a result event whose
+# `usage` sub-object follows a plausible Gemini API-style camelCase naming
+# (promptTokenCount/cachedContentTokenCount/candidatesTokenCount), since Qwen Code is a
+# gemini-cli fork and may retain this internal usage-metadata schema regardless of the
+# model backend. This is the primary hypothesis this Issue adapts the parser for, but it
+# is unconfirmed against a real CLI capture — re-validate against real Qwen Code output
+# (docs/porting/strategy.md risk table). No `total_cost_usd` / `modelUsage` fields are
+# present, to exercise the "unknown backend omits cost/model breakdown" fallback path
+# (defaults to 0 / "-").
+{"type":"system","subtype":"init","model":"qwen3-coder-plus","session_id":"sess-tu-0002"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working."}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":3,"usage":{"promptTokenCount":500,"cachedContentTokenCount":40,"candidatesTokenCount":120}}

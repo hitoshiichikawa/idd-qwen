@@ -1,0 +1,5 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Models a result event with no
+# `usage` field at all (matches the M1-1 core-utils synthetic schema baseline, which
+# never included usage). Exercises the all-fields-default-to-0/"-" fallback path.
+{"type":"system","subtype":"init","model":"qwen3-coder-plus","session_id":"sess-tu-0003"}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":2}
