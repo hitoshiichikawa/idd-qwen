@@ -1,0 +1,6 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Hand-authored to model Qwen Code (gemini-cli fork) --output-format stream-json (NDJSON). Re-validate against real Qwen Code output. See ../parser-driver.sh header. (This '#' line is dropped by the parser's `try fromjson catch empty`.)
+{"type":"system","subtype":"init","model":"qwen3-coder-plus","session_id":"sess-0001"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Let me implement this."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"write_file","input":{"path":"src/x.ts"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Implemented feature X successfully.","num_turns":4}
