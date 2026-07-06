@@ -1,0 +1,13 @@
+# Tasks (top-level unchecked incl deferrable = 8 → warn)
+- [ ] 1. one
+- [ ] 1.1 child excluded (sub id)
+- [ ] 1.2 child excluded
+- [ ] 2. two
+- [ ] 3. three
+- [ ] 4. four
+- [ ] 5. five
+- [ ] 6. six
+- [ ] 7. seven
+- [ ]* 8. deferrable counts
+- [x] 9. done excluded
+- [x]* 10. done deferrable excluded

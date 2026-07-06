@@ -1,0 +1,16 @@
+## Design Review
+
+### AC カバレッジ
+- 該当: approve
+- 根拠: requirements.md の numeric ID は design.md / tasks.md でカバー済み。
+
+### design⇄tasks 整合
+- 該当: approve
+- 根拠: design.md の Components は tasks.md の _Boundary:_ に反映済み。
+
+### Traceability
+- 該当: approve
+- 根拠: tasks.md の _Requirements:_ は requirements.md に実在。
+
+## Verdict
+VERDICT: approve
