@@ -1,0 +1,20 @@
+{
+  "status": "needs-decisions",
+  "needs_architect": false,
+  "architect_reason": "軽微な修正のため不要",
+  "rationale": "認証方式の選定が Issue 本文から確定できない",
+  "decisions": [
+    {
+      "topic": "認証方式の選定",
+      "question": "セッション認証と JWT のどちらを採用しますか？",
+      "options": [
+        "Option A: セッション認証",
+        "Option B: JWT"
+      ],
+      "impact": "認証基盤全体の実装方針が変わる",
+      "recommendation": "既存構成との整合からセッション認証を推奨",
+      "classification": "human-only"
+    }
+  ],
+  "edit_paths": []
+}
