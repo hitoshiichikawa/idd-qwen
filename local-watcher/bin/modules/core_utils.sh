@@ -349,6 +349,54 @@ qwen_run_stage() {
   return "$rc"
 }
 
+# ─── Quota-Aware Stage Routing（idd-claude #66 参照移植 / M6-2 再配線）───
+#
+# qwen_run_stage を quota-aware wrapper（quota-aware.sh の qa_run_qwen_stage）経由で起動する
+# 薄いルーティングヘルパー。全ステージ（Triage / Developer / Reviewer / Debugger / PjM ...）は
+# 直接 qwen_run_stage を呼ぶ代わりに本関数を経由することで、quota 枯渇（持続的 429）検出時に
+# exit 99 sentinel を上位へ伝播できる。idd-claude が各 call site で qa_run_claude_stage を直呼び
+# していた配線を、idd-qwen では「qwen_run_stage という抽象層 + テストドライバ非ロード互換」の
+# 2 制約に合わせて本ヘルパーへ一本化した（配線パリティは維持 / 挙動同値）。
+#
+# ルーティング方針:
+#   - quota-aware.sh が source 済み（qa_run_qwen_stage 定義あり）かつ QUOTA_AWARE_ENABLED=true:
+#     qa_run_qwen_stage でラップし、quota 検出時に 99 を返す。内側 qwen_run_stage は
+#     _qwen_run_stage_notee（`local LOG=""`）で tee を無効化し、stream を qa_run_qwen_stage 側の
+#     tee + qa_detect_rate_limit へ一本化する（同一 $LOG への二重追記を防ぐ）。
+#   - 未 source（一部テストドライバ）/ opt-out（QUOTA_AWARE_ENABLED=false）:
+#     qwen_run_stage を直接呼び、本機能導入前と完全等価に振る舞う（NFR 2.1 / 既存挙動互換）。
+#     この分岐が「既存 fake qwen 前提テストが通り続ける」ことの構造保証（gate）である。
+#
+# 引数:
+#   $1  = stage_label（ログ識別用の空白なし文字列。qa 側 reset 永続化ログにも使う）
+#   $2  = reset_file（quota 検出時に reset epoch を 1 行書き込む先。呼び出し側が cat して
+#         qa_handle_quota_exceeded に渡す。opt-out / 非検出時は空のまま）
+#   $3  = prompt（qwen -p に渡すプロンプト全文）
+#   $4+ = 追加の qwen 引数（--json-schema 等）
+# 使用する環境変数: qwen_run_stage と同一（STAGE_MODEL / STAGE_MAX_TURNS / STAGE_WALL_TIME /
+#   QWEN_BIN / LOG）。呼び出し側の env prefix はそのまま内側 qwen_run_stage へ伝播する。
+# 戻り値: qwen raw exit code（0 / 53 / 55 / 130 / ...）/ 99 = quota 検出（quota-aware 有効時のみ）
+qwen_run_stage_quota_aware() {
+  local _qrs_label="$1" _qrs_reset="$2" _qrs_prompt="$3"
+  shift 3
+  if [ "${QUOTA_AWARE_ENABLED:-true}" = "true" ] && declare -F qa_run_qwen_stage >/dev/null 2>&1; then
+    qa_run_qwen_stage "$_qrs_label" "$_qrs_reset" -- \
+      _qwen_run_stage_notee "$_qrs_label" "$_qrs_prompt" "$@"
+  else
+    qwen_run_stage "$_qrs_label" "$_qrs_prompt" "$@"
+  fi
+}
+
+# qa_run_qwen_stage の内側で使う tee 抑止版 qwen_run_stage。`local LOG=""` で core の tee 経路を
+# 無効化し、stream-json を stdout に流して qa_run_qwen_stage 側の `tee -a "$LOG"` +
+# qa_detect_rate_limit へ渡す（同一 $LOG への二重追記を防ぐ）。bash の dynamic scope により
+# 内側 qwen_run_stage は本 local LOG を参照する。opt-out 経路では本関数を経由しないため、
+# qwen_run_stage の従来 tee がそのまま効く（既存挙動互換）。
+_qwen_run_stage_notee() {
+  local LOG=""
+  qwen_run_stage "$@"
+}
+
 # ─── Qwen stream-json（NDJSON）パーサ ───
 #
 # Qwen Code（gemini-cli fork）が `--output-format stream-json` で出力する NDJSON を解釈する

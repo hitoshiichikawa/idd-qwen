@@ -4,20 +4,21 @@
 #                    参照移植 / M3-2）
 #
 # ─── Qwen 適応の要点（idd-claude との差分 / Issue #48 / docs/porting/strategy.md §2・§3）───
-#   1. Debugger 起動は core_utils.sh の `qwen_run_stage`（strategy.md §3）経由に置換。
-#      idd-claude の `qa_run_claude_stage <label> <reset_file> -- claude --print "$prompt"
-#      --model ... --permission-mode bypassPermissions --max-turns ... --output-format
+#   1. Debugger 起動は core_utils.sh の `qwen_run_stage_quota_aware`（strategy.md §3 / M6-2）
+#      経由に置換。idd-claude の `qa_run_claude_stage <label> <reset_file> -- claude --print
+#      "$prompt" --model ... --permission-mode bypassPermissions --max-turns ... --output-format
 #      stream-json --verbose "${CLAUDE_HOOK_ARGS[@]}"` を、
 #        STAGE_MODEL=$DEBUGGER_MODEL / STAGE_MAX_TURNS=$DEBUGGER_MAX_TURNS /
-#        STAGE_WALL_TIME=$DEBUGGER_WALL_TIME qwen_run_stage "Debugger-<trigger>-<task>" "$prompt"
+#        STAGE_WALL_TIME=$DEBUGGER_WALL_TIME qwen_run_stage_quota_aware "Debugger-<trigger>-<task>"
+#        "$reset_file" "$prompt"
 #      に置換する（`--approval-mode yolo` / `--output-format stream-json` / `--max-wall-time` は
 #      wrapper が固定付与。per-task-loop-exec.sh runner と同一イディオム）。
-#   2. **quota-aware（qa_run_claude_stage の rc=99 / qa_handle_quota_exceeded）は意図的省略**
-#      （slot-worker.sh / per-task-loop-exec.sh の適応方針と同一 / M6-2 で再配線）。
-#      run_debugger_stage は rc=99 を返さず、exit 53=max-turns 到達を含むあらゆる非ゼロ exit を
-#      `debugger-failed` 失敗として扱う（strategy.md §4 の exit code 分類）。呼び出し側
-#      （run_per_task_loop / impl-pipeline の Stage B'）の 99 分岐は構造 parity のため温存され
-#      現状 unreachable。qa-reset 一時ファイル群も不要になり除去。
+#   2. **quota-aware（qa_run_qwen_stage の rc=99 / qa_handle_quota_exceeded）は M6-2 で配線済み**
+#      （slot-worker.sh / per-task-loop-exec.sh と同一の qwen_run_stage_quota_aware 経由）。
+#      run_debugger_stage は quota 枯渇時に needs-quota-wait 遷移した上で rc=99 を返し、それ以外の
+#      exit 53=max-turns 到達を含む非ゼロ exit は `debugger-failed` 失敗として扱う（strategy.md
+#      §4 の exit code 分類）。呼び出し側（run_per_task_loop / impl-pipeline の Stage B'）の 99
+#      分岐が受けて Phase 0 停止する。fallback 環境では rc=99 は発生しない。
 #   3. read-only 保証の判断（Issue #48 適応ポイント）: Debugger は **debugger-notes.md を
 #      正当に Write** するエージェントであり、pr-design-reviewer.sh の read-only reviewer とは
 #      性質が異なる。従って「起動後 `git status --porcelain` 検出 → `git checkout -- .` 破棄」
@@ -452,10 +453,9 @@ EOF
 #   0   = Debugger 正常終了 + debugger-notes.md 形式 verify 成功（呼び出し側は Stage A''/A' を起動）
 #   1   = qwen 非 0 exit（exit 53=max-turns 到達を含む）/ debugger-notes.md 不在 / 必須セクション欠落
 #         （呼び出し側で mark_issue_failed → return 1）
-#
-# Qwen 適応: idd-claude の rc=99（quota 超過 / qa_handle_quota_exceeded）は返さない
-# （quota-aware 未移植 / M6-2 で再配線）。呼び出し側の 99 分岐は構造 parity のため温存され
-# 現状 unreachable。
+#   99  = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）。
+#         呼び出し側（per-task-loop.sh / impl-pipeline.sh）の 99 分岐が受けて Phase 0 停止する。
+#         quota-aware.sh 未ロード環境（fallback）では rc=99 は発生しない（既存挙動互換）。
 #
 # Requirements: 2.6, 3.6, 7.4, NFR 2.1, NFR 2.2, NFR 2.3, NFR 5.1
 run_debugger_stage() {
@@ -472,16 +472,28 @@ run_debugger_stage() {
   local prompt
   prompt=$(build_debugger_prompt "$trigger" "$task_id" "$review_notes_path")
 
-  # qwen_run_stage（strategy.md §3）: stream-json は wrapper 内の tee で $LOG に追記される
-  # ため stdout は捨てる（per-task-loop-exec.sh runner と同一イディオム）。CLAUDE_HOOK_ARGS は
-  # guard-hook 配線で構築される配列（未定義でも安全展開）。
+  # qwen_run_stage_quota_aware（M6-2 配線）: quota 枯渇時は exit 99 を返す。stream-json は
+  # wrapper 内の tee で $LOG に追記されるため stdout は捨てる（per-task-loop-exec.sh runner と
+  # 同一イディオム）。CLAUDE_HOOK_ARGS は guard-hook 配線で構築される配列（未定義でも安全展開）。
   local _stage_label="Debugger-${trigger}-${task_label}"
-  local _dbg_rc=0 _dbg_status
+  local _dbg_rc=0 _dbg_status _qa_reset_file
+  _qa_reset_file="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-debugger-${trigger}-${task_label}-$(date +%Y%m%d-%H%M%S)"
   STAGE_MODEL="$DEBUGGER_MODEL" \
   STAGE_MAX_TURNS="$DEBUGGER_MAX_TURNS" \
   STAGE_WALL_TIME="$DEBUGGER_WALL_TIME" \
-    qwen_run_stage "$_stage_label" "$prompt" \
+    qwen_run_stage_quota_aware "$_stage_label" "$_qa_reset_file" "$prompt" \
       ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _dbg_rc=$?
+
+  # quota 検出（rc=99）: qa_handle_quota_exceeded で needs-quota-wait 遷移 + reset 永続化し、
+  # 呼び出し側（per-task-loop.sh / impl-pipeline.sh の 99 分岐）へ 99 を伝播する（Phase 0 停止）。
+  if [ "$_dbg_rc" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+    local _qa_epoch; _qa_epoch=$(cat "$_qa_reset_file" 2>/dev/null || echo "")
+    qa_handle_quota_exceeded "$NUMBER" "$_stage_label" "$_qa_epoch"
+    rm -f "$_qa_reset_file"
+    dbg_log "trigger=$trigger issue=#${NUMBER} task=${task_label} end rc=99 result=quota-exceeded" >> "$LOG"
+    return 99
+  fi
+  rm -f "$_qa_reset_file"
   _dbg_status="$(qwen_classify_exit_code "$_dbg_rc")"
 
   case "$_dbg_status" in
@@ -489,9 +501,8 @@ run_debugger_stage() {
       dbg_log "trigger=$trigger issue=#${NUMBER} task=${task_label} end rc=0" >> "$LOG"
       ;;
     *)
-      # Qwen 適応: idd-claude の rc=99（quota 超過 / qa_handle_quota_exceeded）分岐は意図的省略
-      # （quota-aware 未移植 / M6-2 で再配線）。exit 53=max-turns 到達を含むあらゆる非ゼロ exit を
-      # Debugger 失敗（debugger-failed）として扱う（strategy.md §4）。
+      # exit 53=max-turns 到達を含むあらゆる非ゼロ exit を Debugger 失敗（debugger-failed）として
+      # 扱う（strategy.md §4）。quota 99 は上の分岐で処理済みのためここには来ない。
       dbg_log "trigger=$trigger issue=#${NUMBER} task=${task_label} end rc=$_dbg_rc status=$_dbg_status result=error" >> "$LOG"
       mark_issue_failed "debugger-failed" "Debugger サブエージェント（trigger=\`${trigger}\`, task=\`${task_label}\`）が非 0 exit で異常終了しました（qwen rc=${_dbg_rc} / status=${_dbg_status}。exit 53=ターン上限到達を含む）。Stage A'' / Stage A' / Stage B'' / Round 3 は実行されません。\`$LOG\` の Debugger 実行ログを確認してください。"
       return 1

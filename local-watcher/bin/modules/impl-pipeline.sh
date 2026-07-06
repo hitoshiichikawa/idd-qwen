@@ -31,13 +31,15 @@
 #      stage の exit 53 は stage 失敗として扱い、失敗行に rc / status を記録する
 #      （per-task-loop-exec.sh と同一の適応パターン: status=max-turns ログ）。Reviewer の
 #      exit 53 → REVIEWER_MAX_TURNS_EXTENDED 1 回拡張は impl-pipeline-review.sh 側。
-#   3. quota-aware（rc=99 → needs-quota-wait 遷移）は **意図的省略**（M6-2 で再配線）:
-#      - inline stage（Stage A / A' / A'' / C）の qwen 直接起動には 99 分岐を置かない
-#        （raw exit 99 を quota と誤認して正常終了扱いする silent fail を作らないため。
-#        slot-worker.sh design 分岐と同じ適応）
-#      - runner 契約経由（run_reviewer_stage / run_per_task_loop / run_debugger_stage）の
-#        呼び出し側 99 分岐は構造 parity のため温存（runner は rc=99 を返さない /
-#        現状 unreachable / per-task-loop.sh と同じ適応）
+#   3. quota-aware（rc=99 → needs-quota-wait 遷移）は **M6-2 で配線済み**:
+#      - inline stage（Stage A / A' / A'' / C）は core_utils.sh の qwen_run_stage_quota_aware
+#        経由で起動し、quota 枯渇時に qa_handle_quota_exceeded で needs-quota-wait 遷移した上で
+#        inline 99 分岐が Phase 0 停止（return 0）する。qa_handle_quota_exceeded の declare -F
+#        guard により、quota-aware.sh 未ロード環境（fallback）で raw exit 99 を quota と誤認する
+#        silent fail は起きない（従来の failure 経路に落ちる）。
+#      - runner 契約経由（run_reviewer_stage / run_per_task_loop / run_debugger_stage）は
+#        runner 内で needs-quota-wait 遷移した上で rc=99 を返し、呼び出し側 99 分岐が受ける
+#        （per-task-loop.sh と同じ配線）
 #   4. 未移植モジュールへの参照は impl_pipeline_init の fallback shim で skip 適応
 #      （per_task_loop_init / slot_worker_init と同パターン。本ファイル末尾参照）:
 #        - stage-checkpoint.sh (M2-4) : stage_checkpoint_resolve_resume_point → return 0
@@ -316,7 +318,7 @@ run_impl_pipeline() {
           # 冪等性は既存 impl-resume 機構が担保 / Req 2.1）。
           #
           # quota パスとの非干渉 (Req 3.2/3.3): 本保留は `needs-quota-wait` を一切付与しない
-          # （quota 経路自体が M6-2 未移植。移植後も本保留はラベル除去のみで独立）。
+          # （quota 経路は M6-2 で配線済みだが独立。本保留はラベル除去のみで quota 遷移とは干渉しない）。
           #
           # 副作用失敗の扱い (Req 1.4): `gh issue edit` の失敗は warn 吸収して `return 0` を
           # 維持する（副作用失敗で全体を落とさない方針）。失敗時は `qwen-picked-up` が残り
@@ -365,20 +367,31 @@ run_impl_pipeline() {
       else
         echo "--- Stage A 実行（$MODE / PM + Developer）---" >> "$LOG"
         prompt_a=$(build_dev_prompt_a "$MODE")
-        # Qwen 適応: qwen_run_stage（strategy.md §3）で Developer stage を起動。stream-json
-        # は wrapper 内の tee で $LOG に追記されるため stdout は捨てる。quota 検出
-        # （idd-claude #66 の qa_run_claude_stage rc=99 → needs-quota-wait 遷移）は M6-2 で
-        # Qwen 版 wrapper をここへ再配線する（意図的省略 / inline 99 分岐は置かない）。
-        local _dev_rc_a=0
+        # Qwen 適応（M6-2 配線済み）: qwen_run_stage_quota_aware（strategy.md §3）で Developer
+        # stage を起動。stream-json は wrapper 内の tee で $LOG に追記されるため stdout は捨てる。
+        # quota 検出（idd-claude #66 の qa_run_claude_stage rc=99 → needs-quota-wait 遷移）を
+        # qa_run_qwen_stage 経由で復元し、inline 99 分岐で受ける。
+        local _dev_rc_a=0 _qa_reset_file_a
+        _qa_reset_file_a="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-stageA-$(date +%Y%m%d-%H%M%S)"
         STAGE_MODEL="$DEV_MODEL" \
         STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
         STAGE_WALL_TIME="$DEV_WALL_TIME" \
-          qwen_run_stage "StageA" "$prompt_a" \
+          qwen_run_stage_quota_aware "StageA" "$_qa_reset_file_a" "$prompt_a" \
             ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _dev_rc_a=$?
         # run サマリ: Stage A（通常 Developer 経路）実行を記録し degraded 兆候を反映
         # （失敗でも qwen 起動は試みられたため stage は走った / Req 2.1, 6.x）。
         rs_record_stage A
         rs_scan_degraded_log "$LOG"
+        # quota 検出（rc=99）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止（return 0 /
+        # Resume Processor が次 tick で再開）。fallback 環境では rc=99 は発生しない。
+        if [ "$_dev_rc_a" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+          local _qa_epoch_a; _qa_epoch_a=$(cat "$_qa_reset_file_a" 2>/dev/null || echo "")
+          qa_handle_quota_exceeded "$NUMBER" "StageA" "$_qa_epoch_a"
+          rm -f "$_qa_reset_file_a"
+          echo "⏸️ #$NUMBER: Stage A で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+          return 0
+        fi
+        rm -f "$_qa_reset_file_a"
         case "$_dev_rc_a" in
           0)
             # idd-claude #106 Req 1: Stage A 成功宣言の前にローカル HEAD が origin に到達して
@@ -458,7 +471,7 @@ run_impl_pipeline() {
       run_debugger_stage "blocked" "" "" || _dbg_rc=$?
       case "$_dbg_rc" in
         99)
-          # quota 超過（M6-2 未移植のため現状 unreachable / 構造 parity のため温存）
+          # quota 超過（M6-2 配線済み）: run_debugger_stage 内で needs-quota-wait 遷移済み。Phase 0 停止。
           echo "⏸️ #$NUMBER: Debugger (BLOCKED 経路) で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
           return 0
           ;;
@@ -479,15 +492,25 @@ run_impl_pipeline() {
       prompt_redo_bl=$(build_dev_prompt_redo_with_fix_plan \
         "" \
         "$REPO_DIR/$SPEC_DIR_REL/debugger-notes.md")
-      local _dev_rc_bl=0
+      local _dev_rc_bl=0 _qa_reset_file_bl
+      _qa_reset_file_bl="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-stageA-prime-blocked-$(date +%Y%m%d-%H%M%S)"
       STAGE_MODEL="$DEV_MODEL" \
       STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
       STAGE_WALL_TIME="$DEV_WALL_TIME" \
-        qwen_run_stage "StageA-prime-blocked" "$prompt_redo_bl" \
+        qwen_run_stage_quota_aware "StageA-prime-blocked" "$_qa_reset_file_bl" "$prompt_redo_bl" \
           ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _dev_rc_bl=$?
       # run サマリ: Stage A'（BLOCKED 経路 Developer 再起動）実行を記録（Req 2.1, 6.x）。
       rs_record_stage "A'"
       rs_scan_degraded_log "$LOG"
+      # quota 検出（rc=99 / M6-2 配線）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止。
+      if [ "$_dev_rc_bl" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+        local _qa_epoch_bl; _qa_epoch_bl=$(cat "$_qa_reset_file_bl" 2>/dev/null || echo "")
+        qa_handle_quota_exceeded "$NUMBER" "StageA-prime-blocked" "$_qa_epoch_bl"
+        rm -f "$_qa_reset_file_bl"
+        echo "⏸️ #$NUMBER: Stage A' (BLOCKED 経路) で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+        return 0
+      fi
+      rm -f "$_qa_reset_file_bl"
       case "$_dev_rc_bl" in
         0)
           if ! verify_pushed_or_retry "stageA-prime-blocked-push-missing" "$BRANCH" "Stage A' (BLOCKED 経路)"; then
@@ -599,9 +622,8 @@ run_impl_pipeline() {
           publish_qwen_review_status 1 || true
           ;;
         99)
-          # idd-claude #66: Reviewer round=1 で quota 超過検出。Qwen 適応: run_reviewer_stage は
-          # rc=99 を返さない（quota-aware / M6-2 未移植）。本分岐は構造 parity のための温存で
-          # 現状 unreachable（per-task-loop.sh の 99 分岐と同じ扱い / M6-2 で再配線）。
+          # idd-claude #66（M6-2 配線済み）: Reviewer round=1 で quota 超過検出。run_reviewer_stage
+          # 内で needs-quota-wait 遷移済み。Phase 0 停止（per-task-loop.sh の 99 分岐と同じ扱い）。
           echo "⏸️ #$NUMBER: Reviewer round=1 で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
           return 0
           ;;
@@ -622,17 +644,27 @@ run_impl_pipeline() {
           # ── Stage A' (Developer 再実行) ──
           echo "--- Stage A' 実行（Developer 再実行 / Reviewer reject 差し戻し）---" >> "$LOG"
           prompt_redo=$(build_dev_prompt_redo "$REPO_DIR/$SPEC_DIR_REL/review-notes.md")
-          # Qwen 適応: qwen_run_stage で Developer 再実行（quota 経路は M6-2 / 意図的省略）
-          local _dev_rc_aredo=0
+          # Qwen 適応（M6-2 配線済み）: qwen_run_stage_quota_aware で Developer 再実行。
+          local _dev_rc_aredo=0 _qa_reset_file_aredo
+          _qa_reset_file_aredo="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-stageA-redo-$(date +%Y%m%d-%H%M%S)"
           STAGE_MODEL="$DEV_MODEL" \
           STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
           STAGE_WALL_TIME="$DEV_WALL_TIME" \
-            qwen_run_stage "StageA-redo" "$prompt_redo" \
+            qwen_run_stage_quota_aware "StageA-redo" "$_qa_reset_file_aredo" "$prompt_redo" \
               ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _dev_rc_aredo=$?
           # run サマリ: Stage A'（Reviewer reject 差し戻し Developer 再実行）実行を記録
           # （Req 2.1, 6.x）。
           rs_record_stage "A'"
           rs_scan_degraded_log "$LOG"
+          # quota 検出（rc=99 / M6-2 配線）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止。
+          if [ "$_dev_rc_aredo" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+            local _qa_epoch_aredo; _qa_epoch_aredo=$(cat "$_qa_reset_file_aredo" 2>/dev/null || echo "")
+            qa_handle_quota_exceeded "$NUMBER" "StageA-redo" "$_qa_epoch_aredo"
+            rm -f "$_qa_reset_file_aredo"
+            echo "⏸️ #$NUMBER: Stage A' で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+            return 0
+          fi
+          rm -f "$_qa_reset_file_aredo"
           case "$_dev_rc_aredo" in
             0)
               # idd-claude #106 Req 2: Stage A' 成功宣言の前にローカル HEAD が origin に到達して
@@ -678,8 +710,7 @@ run_impl_pipeline() {
               publish_qwen_review_status 2 || true
               ;;
             99)
-              # Qwen 適応: 構造 parity のための温存（run_reviewer_stage は rc=99 を返さない /
-              # 現状 unreachable / M6-2 で再配線）。
+              # quota 超過（M6-2 配線済み）: run_reviewer_stage 内で needs-quota-wait 遷移済み。Phase 0 停止。
               echo "⏸️ #$NUMBER: Reviewer round=2 で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
               return 0
               ;;
@@ -711,7 +742,7 @@ run_impl_pipeline() {
                 run_debugger_stage "round2-reject" "" "$REPO_DIR/$SPEC_DIR_REL/review-notes.md" || _dbg_rc=$?
                 case "$_dbg_rc" in
                   99)
-                    # quota 超過（M6-2 未移植のため現状 unreachable / 構造 parity のため温存）
+                    # quota 超過（M6-2 配線済み）: run_debugger_stage 内で needs-quota-wait 遷移済み。Phase 0 停止。
                     echo "⏸️ #$NUMBER: Debugger で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
                     return 0
                     ;;
@@ -731,12 +762,22 @@ run_impl_pipeline() {
                 prompt_redo_fp=$(build_dev_prompt_redo_with_fix_plan \
                   "$REPO_DIR/$SPEC_DIR_REL/review-notes.md" \
                   "$REPO_DIR/$SPEC_DIR_REL/debugger-notes.md")
-                local _dev_rc_app=0
+                local _dev_rc_app=0 _qa_reset_file_app
+                _qa_reset_file_app="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-stageA-pp-$(date +%Y%m%d-%H%M%S)"
                 STAGE_MODEL="$DEV_MODEL" \
                 STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
                 STAGE_WALL_TIME="$DEV_WALL_TIME" \
-                  qwen_run_stage "StageA-pp" "$prompt_redo_fp" \
+                  qwen_run_stage_quota_aware "StageA-pp" "$_qa_reset_file_app" "$prompt_redo_fp" \
                     ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _dev_rc_app=$?
+                # quota 検出（rc=99 / M6-2 配線）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止。
+                if [ "$_dev_rc_app" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+                  local _qa_epoch_app; _qa_epoch_app=$(cat "$_qa_reset_file_app" 2>/dev/null || echo "")
+                  qa_handle_quota_exceeded "$NUMBER" "StageA-pp" "$_qa_epoch_app"
+                  rm -f "$_qa_reset_file_app"
+                  echo "⏸️ #$NUMBER: Stage A'' で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+                  return 0
+                fi
+                rm -f "$_qa_reset_file_app"
                 case "$_dev_rc_app" in
                   0)
                     if ! verify_pushed_or_retry "stageA-pp-push-missing" "$BRANCH" "Stage A''"; then
@@ -778,8 +819,7 @@ run_impl_pipeline() {
                     # 既存 approve 後経路（Stage C）に合流するため case を抜ける
                     ;;
                   99)
-                    # Qwen 適応: 構造 parity のための温存（run_reviewer_stage は rc=99 を
-                    # 返さない / 現状 unreachable / M6-2 で再配線）。
+                    # quota 超過（M6-2 配線済み）: run_reviewer_stage 内で needs-quota-wait 遷移済み。Phase 0 停止。
                     dbg_log "trigger=round2-reject issue=#${NUMBER} task=none round3 result=quota-exceeded" >> "$LOG"
                     echo "⏸️ #$NUMBER: Reviewer round=3 で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
                     return 0
@@ -953,23 +993,34 @@ run_impl_pipeline() {
     return 1
   fi
   prompt_c=$(build_dev_prompt_c "$MODE")
-  # Qwen 適応: qwen_run_stage で PjM stage を起動（quota 経路は M6-2 / 意図的省略）。
+  # Qwen 適応（M6-2 配線済み）: qwen_run_stage_quota_aware で PjM stage を起動（quota 枯渇時は
+  # exit 99 → needs-quota-wait 遷移）。
   # idd-claude #328: PjM は review-notes の commit / gh pr create / ラベル付け替えという
   # 機械的作業のみのため軽量モデル PJM_MODEL（既定 qwen3-coder-flash）+ 短め PJM_WALL_TIME を
   # 使う。idd-claude #329 の `--agent project-manager` は prompt 本文の役割指示に置換済み
   # （build_dev_prompt_c 参照）。agent 役割逸脱（PR 未作成での空転終了）は後続の
   # verify_stagec_pr_or_retry で外形検知される。
-  local _pjm_rc_c=0
+  local _pjm_rc_c=0 _qa_reset_file_c
+  _qa_reset_file_c="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-stageC-$(date +%Y%m%d-%H%M%S)"
   STAGE_MODEL="$PJM_MODEL" \
   STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
   STAGE_WALL_TIME="$PJM_WALL_TIME" \
-    qwen_run_stage "StageC" "$prompt_c" \
+    qwen_run_stage_quota_aware "StageC" "$_qa_reset_file_c" "$prompt_c" \
       ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _pjm_rc_c=$?
   # run サマリ: Stage C（PjM / PR 作成）実行を記録し degraded 兆候を反映（Req 2.1, 6.x）。
   # 既存 PR ガード（stage_c_existing_pr_guard）で PjM 起動前に early return したケースでは
   # PjM が走らないため本行に到達せず Stage C は記録されない（実際に走った stage のみ / Req 2.1）。
   rs_record_stage C
   rs_scan_degraded_log "$LOG"
+  # quota 検出（rc=99 / M6-2 配線）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止。
+  if [ "$_pjm_rc_c" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+    local _qa_epoch_c; _qa_epoch_c=$(cat "$_qa_reset_file_c" 2>/dev/null || echo "")
+    qa_handle_quota_exceeded "$NUMBER" "StageC" "$_qa_epoch_c"
+    rm -f "$_qa_reset_file_c"
+    echo "⏸️ #$NUMBER: Stage C で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+    return 0
+  fi
+  rm -f "$_qa_reset_file_c"
   case "$_pjm_rc_c" in
     0)
       # idd-claude #104 Bug 3 / Req 4.1〜4.4: qwen RC=0 時点では「PR が実際に作成されたか」が

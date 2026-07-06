@@ -33,10 +33,11 @@
 #   1. Qwen 実行は per-task-loop-exec.sh の runner 群が core_utils.sh の `qwen_run_stage`
 #      経由で行う（本ファイルは dispatcher のみで qwen を直接叩かない）。
 #      **exit 53（--max-session-turns 到達）はタスク失敗として分類**される（exec 側）。
-#   2. quota-aware（rc=99 → needs-quota-wait 遷移）は **意図的省略**（slot-worker.sh の
-#      適応方針 4 と同一 / M6-2 で再配線）。runner 群は rc=99 を返さないため、本ファイルの
-#      99 分岐は現状 unreachable だが、idd-claude との構造 parity と M6-2 再配線容易性の
-#      ため case 分岐として温存する。
+#   2. quota-aware（rc=99 → needs-quota-wait 遷移）は **M6-2 で配線済み**。runner 群
+#      （per-task-loop-exec.sh）は quota 枯渇時に qa_handle_quota_exceeded で needs-quota-wait
+#      へ遷移した上で rc=99 を返し、本ファイルの 99 分岐（return 0 = Phase 0 停止）が受ける。
+#      quota-aware.sh 未ロード環境（fallback）では runner は rc=99 を返さないため 99 分岐は
+#      到達しない（既存挙動互換）。
 #   3. 未移植モジュールへの参照は per_task_loop_init の fallback shim で skip 適応
 #      （slot-worker.sh の slot_worker_init と同パターン）。対象一覧:
 #        - context-map.sh (M3-2)        : cm_enabled → return 1 shim（per-task 各 task の
@@ -421,9 +422,9 @@ pt_should_skip_reviewer() {
 # 副作用:
 #   - 成功時: 全 task が `- [x]` 化 + `docs(tasks): mark <id> as done` commit が積まれる
 #   - 失敗時: `mark_issue_failed` 経由で qwen-failed 付与済
-#   - quota 超過時（rc=99）: idd-claude では needs-quota-wait 遷移後 return 0 としていた。
-#     Qwen 版の runner 群は rc=99 を返さない（quota-aware 未移植 / M6-2 で再配線）ため、
-#     99 分岐は構造 parity のための温存で現状 unreachable
+#   - quota 超過時（rc=99）: M6-2 で配線済み。runner 群（per-task-loop-exec.sh）が
+#     needs-quota-wait 遷移後に rc=99 を返し、本ループの 99 分岐が return 0（Phase 0 停止）で
+#     受ける。Resume Processor が次 tick で再開する。fallback 環境では rc=99 は発生しない。
 #
 # Requirements: 2.1, 2.6, 2.7, 3.4, 3.5, 3.6, 3.7, 5.1, 5.2
 run_per_task_loop() {
@@ -496,8 +497,8 @@ run_per_task_loop() {
         fi
         ;;
       99)
-        # quota 超過: idd-claude #66 規約に従い watcher は正常終了（Resume Processor が
-        # 次 tick で再開）。Qwen 版 runner は rc=99 を返さない（M6-2 で再配線）。
+        # quota 超過（M6-2 配線済み）: runner が needs-quota-wait 遷移済み。idd-claude #66 規約に
+        # 従い watcher は正常終了（return 0 = Phase 0 停止 / Resume Processor が次 tick で再開）。
         echo "⏸️ #$NUMBER: per-task Implementer (task=$task_id) で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
         return 0
         ;;

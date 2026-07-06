@@ -61,11 +61,11 @@
 #      （docs/porting/analysis.md「--safe-mode: extensions/skills/MCP を無効化したハーメチック
 #      実行」/ watcher-config.sh が M2-1 での確定を予告していた判断点）。guard hook opt-in との
 #      両立不可時に WARN を出して見送る分岐は移植元のまま温存。
-#   4. quota-aware（qa_run_claude_stage / exit 99 → needs-quota-wait 遷移）は **意図的省略**。
-#      Claude Max のローリング quota 検出は stream 内 rate_limit_event 解析に依存しており、
-#      Qwen 側の等価イベントは未確認（watcher-config.sh の M6-2 note）。M6-2 の quota-aware.sh
-#      移植時に Qwen 版 wrapper をここへ再配線する。当面は qwen_run_stage の exit code 分類
-#      （qwen_classify_exit_code）で失敗を観測する。
+#   4. quota-aware（qa_run_qwen_stage / exit 99 → needs-quota-wait 遷移）は **M6-2 で配線済み**。
+#      Triage（_triage_attempt）/ design ステージは core_utils.sh の qwen_run_stage_quota_aware
+#      経由で起動し、quota 枯渇（持続的 429）検出時に qa_handle_quota_exceeded で needs-quota-wait
+#      へ遷移した上で Phase 0 停止（正常終了）する。quota-aware.sh 未ロード環境（fallback）では
+#      qwen_run_stage 直呼びとなり rc=99 は発生せず、従来どおり qwen_classify_exit_code で失敗を観測する。
 #   5. 未移植モジュールへの参照は「関数存在チェック（declare -F）で guard して skip」に適応
 #      （後続 Issue の merge で自動有効化）。対象一覧:
 #        - run-summary.sh (M2-5)      : rs_init / rs_set_issue / rs_set_mode / rs_set_result /
@@ -1353,17 +1353,18 @@ _triage_ingest_result() {
   return 1
 }
 
-# qwen_run_stage 1 回分の Triage 実行 + 判定 JSON ingest。
+# qwen_run_stage_quota_aware 1 回分の Triage 実行 + 判定 JSON ingest。
 # 引数:
 #   $1 = kind（"schema" = --json-schema 付与 / "plain" = Claude parity の素実行）
 #   $2 = Triage プロンプト全文
 #   $3 = TRIAGE_FILE パス
-# 使用グローバル: LOG / REPO / TRIAGE_MODEL / TRIAGE_MAX_TURNS / TRIAGE_WALL_TIME /
-#                 TRIAGE_BARE / TRIAGE_JSON_SCHEMA_FILE / CLAUDE_HOOK_ARGS（任意）
-# 戻り値: 0 = JSON 確定 / 1 = qwen 実行が非 0 終了 / 2 = 実行成功だが JSON 取得失敗
-# 副作用: qwen_run_stage 経由の qwen 起動（stream は $LOG に tee 追記。stdout は
+# 使用グローバル: LOG / REPO / REPO_SLUG / NUMBER / TRIAGE_MODEL / TRIAGE_MAX_TURNS /
+#                 TRIAGE_WALL_TIME / TRIAGE_BARE / TRIAGE_JSON_SCHEMA_FILE / CLAUDE_HOOK_ARGS（任意）
+# 戻り値: 0 = JSON 確定 / 1 = qwen 実行が非 0 終了 / 2 = 実行成功だが JSON 取得失敗 /
+#         99 = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）
+# 副作用: qwen_run_stage_quota_aware 経由の qwen 起動（stream は $LOG に tee 追記。stdout は
 #         /dev/null に落として cron mail / SLOT_LOG への stream 洪水を防ぐ =
-#         Claude 版 `>> "$LOG" 2>&1` と等価な観測面）。
+#         Claude 版 `>> "$LOG" 2>&1` と等価な観測面）。quota 検出時は needs-quota-wait 遷移。
 _triage_attempt() {
   local kind="$1"
   local prompt="$2"
@@ -1406,13 +1407,25 @@ _triage_attempt() {
     offset=$(wc -l < "$LOG" | tr -d '[:space:]')
   fi
 
-  # qwen_run_stage 契約（strategy.md §3）: STAGE_* を Triage 用に設定して起動。
-  # 壁時間は --max-wall-time（TRIAGE_WALL_TIME）で CLI ネイティブ管理。
-  local run_rc=0
+  # qwen_run_stage_quota_aware 契約（strategy.md §3 / M6-2）: STAGE_* を Triage 用に設定して起動。
+  # quota 枯渇時は exit 99 を返す。壁時間は --max-wall-time（TRIAGE_WALL_TIME）で CLI ネイティブ管理。
+  local run_rc=0 _qa_reset_file
+  _qa_reset_file="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-triage-${kind}-$(date +%Y%m%d-%H%M%S)"
   STAGE_MODEL="$TRIAGE_MODEL" \
   STAGE_MAX_TURNS="$TRIAGE_MAX_TURNS" \
   STAGE_WALL_TIME="$TRIAGE_WALL_TIME" \
-    qwen_run_stage "Triage" "$prompt" ${extra[@]+"${extra[@]}"} >/dev/null || run_rc=$?
+    qwen_run_stage_quota_aware "Triage" "$_qa_reset_file" "$prompt" ${extra[@]+"${extra[@]}"} >/dev/null || run_rc=$?
+
+  # quota 検出（rc=99）: needs-quota-wait 遷移 + reset 永続化し、呼び出し側へ 99 を伝播する。
+  # 呼び出し側は schema→plain フォールバックを挟まず即 return 0（再試行しても再枯渇するため）。
+  if [ "$run_rc" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+    local _qa_epoch; _qa_epoch=$(cat "$_qa_reset_file" 2>/dev/null || echo "")
+    qa_handle_quota_exceeded "$NUMBER" "Triage" "$_qa_epoch"
+    rm -f "$_qa_reset_file"
+    slot_log "Triage で quota 超過検出 → needs-quota-wait 遷移（kind=${kind}）"
+    return 99
+  fi
+  rm -f "$_qa_reset_file"
 
   if [ "$run_rc" -ne 0 ]; then
     slot_warn "Triage qwen 実行が非 0 終了 (kind=${kind} rc=${run_rc} status=$(qwen_classify_exit_code "$run_rc"))"
@@ -1682,10 +1695,10 @@ _slot_run_issue() {
       "$TRIAGE_TEMPLATE")
 
     echo "--- Triage 実行 ---" >> "$LOG"
-    # Qwen 適応（Issue #42）: qa_run_claude_stage（quota-aware / M6-2 未移植）を経由せず、
-    # core_utils.sh の qwen_run_stage 経由で起動する（strategy.md §3）。quota 検出
-    # （exit 99 → needs-quota-wait 遷移）は Qwen 側の等価イベント確認後、M6-2 の
-    # quota-aware.sh 移植でここへ再配線する（意図的省略）。
+    # Qwen 適応（Issue #42 / M6-2 配線済み）: core_utils.sh の qwen_run_stage_quota_aware 経由で
+    # 起動する（strategy.md §3）。quota-aware 有効時は qa_run_qwen_stage でラップされ、quota 枯渇
+    # （持続的 429）検出時に exit 99 → needs-quota-wait 遷移する（_triage_attempt が qa_handle_quota_exceeded
+    # を呼び、本 case の 99 分岐が Phase 0 停止で受ける）。
     #
     # `--json-schema` 経路（既定 ON / TRIAGE_JSON_SCHEMA_ENABLED=false で opt-out）:
     #   1 回目は schema 付きで実行し、実行失敗 / JSON 取得失敗のいずれでも schema なしで
@@ -1694,7 +1707,8 @@ _slot_run_issue() {
     local _triage_rc=0
     if [ "${TRIAGE_JSON_SCHEMA_ENABLED:-true}" = "true" ]; then
       _triage_attempt schema "$TRIAGE_PROMPT" "$TRIAGE_FILE" || _triage_rc=$?
-      if [ "$_triage_rc" -ne 0 ]; then
+      # rc=99（quota 枯渇 / M6-2）は plain 再試行しても再枯渇するため fallback を挟まない。
+      if [ "$_triage_rc" -ne 0 ] && [ "$_triage_rc" != "99" ]; then
         slot_warn "Triage(--json-schema) 経路が失敗 (rc=${_triage_rc}) → schema なしで再試行（フォールバック）"
         _triage_rc=0
         _triage_attempt plain "$TRIAGE_PROMPT" "$TRIAGE_FILE" || _triage_rc=$?
@@ -1705,6 +1719,12 @@ _slot_run_issue() {
     case "$_triage_rc" in
       0)
         : # 判定 JSON 確定 → 後続処理へ
+        ;;
+      99)
+        # quota 超過（M6-2 配線済み）: _triage_attempt 内で needs-quota-wait 遷移済み。
+        # idd-claude #66 規約に従い watcher は正常終了（Phase 0 停止 / Resume Processor が次 tick で再開）。
+        slot_log "Triage で quota 超過検出 → needs-quota-wait（Phase 0 停止）"
+        return 0
         ;;
       1)
         echo "❌ Triage の実行に失敗" | tee -a "$LOG"
@@ -1958,16 +1978,28 @@ EOF
 )
 
     echo "--- Development 実行（$MODE）---" >> "$LOG"
-    # Qwen 適応: qa_run_claude_stage（quota-aware / M6-2 未移植）を経由せず qwen_run_stage で
-    # 起動する（strategy.md §3）。quota 検出（exit 99 → needs-quota-wait 遷移）は M6-2 で
-    # Qwen 版 wrapper をここへ再配線する（意図的省略）。壁時間は --max-wall-time
-    # （DEV_WALL_TIME）で CLI ネイティブ管理。stream は $LOG に tee 追記され、stdout は
-    # /dev/null に落とす（Claude 版 `>> "$LOG" 2>&1` と等価な観測面）。
-    local _design_rc=0
+    # Qwen 適応（M6-2 配線済み）: core_utils.sh の qwen_run_stage_quota_aware 経由で起動する
+    # （strategy.md §3）。quota-aware 有効時は qa_run_qwen_stage でラップされ、quota 枯渇時に
+    # exit 99 → needs-quota-wait 遷移する。壁時間は --max-wall-time（DEV_WALL_TIME）で CLI
+    # ネイティブ管理。stream は $LOG に tee 追記され、stdout は /dev/null に落とす（Claude 版
+    # `>> "$LOG" 2>&1` と等価な観測面）。
+    local _design_rc=0 _qa_reset_file_design
+    _qa_reset_file_design="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-design-$(date +%Y%m%d-%H%M%S)"
     STAGE_MODEL="$DEV_MODEL" \
     STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
     STAGE_WALL_TIME="$DEV_WALL_TIME" \
-      qwen_run_stage "design" "$DEV_PROMPT" ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _design_rc=$?
+      qwen_run_stage_quota_aware "design" "$_qa_reset_file_design" "$DEV_PROMPT" ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _design_rc=$?
+    # quota 検出（rc=99）: needs-quota-wait 遷移 + reset 永続化して Phase 0 停止（return 0 /
+    # Resume Processor が次 tick で再開）。fallback 環境では rc=99 は発生しない。
+    if [ "$_design_rc" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+      local _qa_epoch_design; _qa_epoch_design=$(cat "$_qa_reset_file_design" 2>/dev/null || echo "")
+      qa_handle_quota_exceeded "$NUMBER" "design" "$_qa_epoch_design"
+      rm -f "$_qa_reset_file_design"
+      echo "⏸️ #$NUMBER: $MODE で quota 超過検出 → needs-quota-wait" | tee -a "$LOG"
+      slot_log "$MODE で quota 超過検出 → needs-quota-wait に遷移"
+      return 0
+    fi
+    rm -f "$_qa_reset_file_design"
     if [ "$_design_rc" -eq 0 ]; then
       echo "✅ #$NUMBER: $MODE 完了" | tee -a "$LOG"
       slot_log "$MODE 完了"

@@ -15,10 +15,10 @@
 #      `reviewer_is_error_max_turns <exit_code>`（watcher-config.sh / exit code 版に適応済み）
 #      を使い、idd-claude の NDJSON 後読み（<logfile> <offset> 引数 + tu_mark_log_offset）は
 #      **意図的省略**（per-task-loop-exec.sh の run_per_task_reviewer と同一適応）。
-#   3. quota-aware（qa_run_claude_stage / rc=99 → needs-quota-wait 遷移）は **意図的省略**
-#      （M6-2 で quota-aware.sh 移植時に再配線）。run_reviewer_stage は rc=99 を返さない
-#      （呼び出し側 run_impl_pipeline の 99 分岐は構造 parity のため温存 / 現状 unreachable）。
-#      qa-reset 一時ファイル群も不要。
+#   3. quota-aware（qa_run_qwen_stage / rc=99 → needs-quota-wait 遷移）は **M6-2 で配線済み**。
+#      run_reviewer_stage は core_utils.sh の qwen_run_stage_quota_aware 経由で起動し、quota 枯渇時に
+#      qa_handle_quota_exceeded で needs-quota-wait 遷移した上で rc=99 を返す。呼び出し側
+#      run_impl_pipeline の 99 分岐が受けて Phase 0 停止する。fallback 環境では rc=99 は発生しない。
 #   4. `claude_log_detect_529`（mark_issue_failed 内の Claude API 529 検出 / idd-claude #259）
 #      は **意図的省略**。Qwen Code は 429/529 リトライを `QWEN_CODE_UNATTENDED_RETRY=1` で
 #      CLI 側に委譲済み（core_utils.sh ヘッダの意図的省略と同根 / strategy.md §3）。
@@ -182,9 +182,8 @@ EOF
 #   2 = 異常終了（qwen crash / parse 失敗 / RESULT 行欠落 = 装飾起因 parse 失敗）
 #   4 = ファイル不在で 1 回限定リトライ後も生成されず（idd-claude #296 Req 2 で導入）
 #   6 = turn 切れ枯渇（exit 53 起因の拡張リトライ後もなお exit 53 / idd-claude #442）
-#
-# Qwen 適応: idd-claude の rc=99（quota 超過）は返さない（quota-aware 未移植 / M6-2 で再配線。
-#   呼び出し側 run_impl_pipeline の 99 分岐は構造 parity のため温存 / 現状 unreachable）。
+#   99 = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）。
+#        呼び出し側 run_impl_pipeline の 99 分岐が受けて Phase 0 停止する。
 #
 # idd-claude #296（ファイル不在検出 + 1 回限定リトライ）:
 #   - 初回起動後 `parse_review_result` が rc=3（ファイル不在）を返した場合、同一 round 内で
@@ -235,27 +234,32 @@ run_reviewer_stage() {
       echo "--- Reviewer 実行 (round=$round) ---" >> "$LOG"
     fi
 
-    # Qwen 適応: qwen_run_stage（strategy.md §3）で fresh Reviewer セッションを起動。
-    # stream-json は wrapper 内の tee で $LOG に追記されるため stdout は捨てる
-    # （per-task-loop-exec.sh の run_per_task_reviewer と同一イディオム）。
+    # Qwen 適応（M6-2 配線済み）: qwen_run_stage_quota_aware（strategy.md §3）で fresh Reviewer
+    # セッションを起動（quota 枯渇時は exit 99）。stream-json は wrapper 内の tee で $LOG に
+    # 追記されるため stdout は捨てる（per-task-loop-exec.sh の run_per_task_reviewer と同一イディオム）。
     # 同一 attempt 内で turn 切れ拡張リトライを最大 1 回まで回す内側ループ。
     # 反復上限を 2（初回 + 拡張リトライ 1 回）に固定し無限ループを防ぐ（Req 1.3）。
-    local _mt_inner_rv
+    local _mt_inner_rv _qa_reset_file_rv _qa_stage_label_rv
     for _mt_inner_rv in 1 2; do
       _rev_rc_rv=0
+      # qwen_run_stage_quota_aware（M6-2 配線）: quota 枯渇時は exit 99 を返す。
+      _qa_stage_label_rv="Reviewer-r${round}-a${attempt}-m${_mt_inner_rv}"
+      _qa_reset_file_rv="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-reviewer-r${round}-a${attempt}-m${_mt_inner_rv}-$(date +%Y%m%d-%H%M%S)"
       STAGE_MODEL="$REVIEWER_MODEL" \
       STAGE_MAX_TURNS="$_current_max_turns_rv" \
       STAGE_WALL_TIME="$REVIEWER_WALL_TIME" \
-        qwen_run_stage "Reviewer-r${round}-a${attempt}-m${_mt_inner_rv}" "$prompt" \
+        qwen_run_stage_quota_aware "$_qa_stage_label_rv" "$_qa_reset_file_rv" "$prompt" \
           ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _rev_rc_rv=$?
 
       # turn 切れ（exit 53）起因の非ゼロ exit のみ、同一 round 内で 1 回だけ拡張 turn 予算で
       # 再実行する。Qwen 適応: idd-claude の NDJSON 後読み（reviewer_is_error_max_turns
       # <logfile> <offset> + tu_mark_log_offset）を exit code 判定
-      # （reviewer_is_error_max_turns <rc>）に置換。
-      if [ "$_rev_rc_rv" != "0" ] \
+      # （reviewer_is_error_max_turns <rc>）に置換。rc=99（quota）は max-turns 扱いしない
+      # （idd-claude と同じく明示除外）。
+      if [ "$_rev_rc_rv" != "0" ] && [ "$_rev_rc_rv" != "99" ] \
          && [ "$_max_turns_retry_used_rv" = "false" ] \
          && reviewer_is_error_max_turns "$_rev_rc_rv"; then
+        rm -f "$_qa_reset_file_rv"
         _max_turns_retry_used_rv="true"
         _current_max_turns_rv="$REVIEWER_MAX_TURNS_EXTENDED"
         # NFR 2.1 / Req 4.6: round / attempt / 拡張 turn 予算 / reason を 1 行で記録
@@ -267,9 +271,24 @@ run_reviewer_stage() {
     done
     case "$_rev_rc_rv" in
       0)
+        rm -f "$_qa_reset_file_rv"
         : # 正常終了 → parse へ
         ;;
+      99)
+        # quota 検出（M6-2 配線）: needs-quota-wait 遷移 + reset 永続化して呼び出し側
+        # （run_impl_pipeline の 99 分岐）へ 99 伝播（Phase 0 停止）。
+        if declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+          local _qa_epoch_rv; _qa_epoch_rv=$(cat "$_qa_reset_file_rv" 2>/dev/null || echo "")
+          qa_handle_quota_exceeded "$NUMBER" "$_qa_stage_label_rv" "$_qa_epoch_rv"
+        fi
+        rm -f "$_qa_reset_file_rv"
+        rv_log "round=$round attempt=$attempt result=quota-exceeded → needs-quota-wait" >> "$LOG"
+        # run サマリ: Reviewer quota（独立 context で起動したが quota 超過 / Req 3.1, 3.3）
+        rs_record_reviewer independent quota "$round"
+        return 99
+        ;;
       *)
+        rm -f "$_qa_reset_file_rv"
         # idd-claude #442 Req 3.1, 3.3, 3.4: 拡張リトライ後も turn 切れ枯渇なら区別された
         # return code 6（reviewer-max-turns-exhausted）で escalation。run-summary は
         # degraded で記録（reviewer-error / missing-file と同じ degraded 系 / Req 3.3）。

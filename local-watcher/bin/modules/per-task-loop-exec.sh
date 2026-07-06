@@ -20,10 +20,12 @@
 #      （idd-claude #442）は `reviewer_is_error_max_turns <exit_code>`（watcher-config.sh
 #      で Qwen 適応済み）を用いる。これに伴い idd-claude の `tu_mark_log_offset` による
 #      $LOG 行 offset 記録（NDJSON 後読み用）は不要になり **意図的省略**。
-#   3. quota-aware（qa_run_claude_stage / rc=99 → needs-quota-wait 遷移）は **意図的省略**
-#      （slot-worker.sh の適応方針 4 と同一 / M6-2 で quota-aware.sh 移植時に再配線）。
-#      runner 3 関数は rc=99 を返さない（呼び出し側 run_per_task_loop の 99 分岐は
-#      構造 parity のため温存 / 現状 unreachable）。qa-reset 一時ファイル群も不要。
+#   3. quota-aware（qa_run_qwen_stage / rc=99 → needs-quota-wait 遷移）は **M6-2 で配線済み**。
+#      runner 3 関数（implementer / redo / reviewer）は core_utils.sh の
+#      `qwen_run_stage_quota_aware` 経由で qwen を起動し、quota 枯渇時に qa_handle_quota_exceeded
+#      で needs-quota-wait へ遷移した上で rc=99 を返す。呼び出し側 run_per_task_loop の 99 分岐
+#      （return 0 = Phase 0 停止）が本 rc を受けて Resume Processor による再開に委ねる。
+#      quota-aware.sh 未ロード環境（fallback）では qwen_run_stage 直呼びとなり rc=99 は発生しない。
 #   4. mark_issue_failed / publish_terminal_failure_artifacts（impl-pipeline-review.sh /
 #      M2-3 未移植）は per_task_loop_init（per-task-loop.sh）の fallback shim が
 #      _slot_mark_failed へ委譲する。M2-3 移植後は後勝ち source で実装が上書きされる。
@@ -136,8 +138,7 @@ EOF
 #   0  = success（Implementer が正常終了 + `docs(tasks): mark <id> as done` commit が積まれた前提）
 #   1  = qwen 非 0 exit（**exit 53 = --max-session-turns 到達を含む** / 規約違反）。
 #        qwen-failed は呼び出し側で付与
-#
-# Qwen 適応: idd-claude の rc=99（quota 超過）は返さない（quota-aware 未移植 / M6-2 で再配線）。
+#   99 = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）
 #
 # Requirements: 2.2, 2.6, NFR 1.3, NFR 2.1, NFR 2.2
 run_per_task_implementer() {
@@ -148,14 +149,30 @@ run_per_task_implementer() {
   pt_log "task=$task_id implementer start (model=$DEV_MODEL, max-session-turns=$DEV_MAX_TURNS, max-wall-time=$DEV_WALL_TIME)" >> "$LOG"
   echo "--- per-task Implementer 実行 (task=$task_id) ---" >> "$LOG"
 
-  # qwen_run_stage（strategy.md §3）: stream-json は wrapper 内の tee で $LOG に追記される
-  # ため stdout は捨てる（slot-worker.sh design モードと同一イディオム）。
+  # qwen_run_stage_quota_aware（M6-2 配線）: quota-aware 有効時は qa_run_qwen_stage 経由で
+  # quota 枯渇（持続的 429）を検出し exit 99 を返す。stream-json は wrapper 内の tee で $LOG に
+  # 追記されるため stdout は捨てる（slot-worker.sh design モードと同一イディオム）。
   local _pt_rc=0 _pt_status
+  local _qa_reset_file _qa_stage_label
+  _qa_stage_label="PerTask-Impl-${task_id}"
+  _qa_reset_file="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-pt-impl-${task_id}-$(date +%Y%m%d-%H%M%S)"
   STAGE_MODEL="$DEV_MODEL" \
   STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
   STAGE_WALL_TIME="$DEV_WALL_TIME" \
-    qwen_run_stage "PerTask-Impl-${task_id}" "$prompt" \
+    qwen_run_stage_quota_aware "$_qa_stage_label" "$_qa_reset_file" "$prompt" \
       ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _pt_rc=$?
+
+  # quota 検出（rc=99）: qa_handle_quota_exceeded で needs-quota-wait 遷移 + reset 永続化し、
+  # 呼び出し側（run_per_task_loop）へ 99 を伝播する（Phase 0 停止 / Resume Processor が次 tick で
+  # 再開）。quota-aware.sh 未ロード環境では 99 は発生しないため fallback 経路に影響しない。
+  if [ "$_pt_rc" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+    local _qa_epoch; _qa_epoch=$(cat "$_qa_reset_file" 2>/dev/null || echo "")
+    qa_handle_quota_exceeded "$NUMBER" "$_qa_stage_label" "$_qa_epoch"
+    rm -f "$_qa_reset_file"
+    pt_log "task=$task_id implementer end rc=99 result=quota-exceeded" >> "$LOG"
+    return 99
+  fi
+  rm -f "$_qa_reset_file"
   _pt_status="$(qwen_classify_exit_code "$_pt_rc")"
 
   case "$_pt_status" in
@@ -198,6 +215,7 @@ run_per_task_implementer() {
 # 戻り値:
 #   0  = success
 #   1  = qwen 非 0 exit（exit 53 = ターン上限到達を含む / qwen-failed は呼び出し側で付与）
+#   99 = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）
 #
 # Requirements: 1.1, 1.2, 4.3 (idd-claude #305), NFR 1.1, NFR 1.2
 run_per_task_implementer_redo() {
@@ -210,11 +228,24 @@ run_per_task_implementer_redo() {
   echo "--- per-task Implementer Redo 実行 (task=$task_id, redo_mode=$redo_mode) ---" >> "$LOG"
 
   local _pt_rc=0 _pt_status
+  local _qa_reset_file _qa_stage_label
+  _qa_stage_label="PerTask-Impl-Redo-${task_id}-${redo_mode}"
+  _qa_reset_file="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-pt-impl-redo-${task_id}-${redo_mode}-$(date +%Y%m%d-%H%M%S)"
   STAGE_MODEL="$DEV_MODEL" \
   STAGE_MAX_TURNS="$DEV_MAX_TURNS" \
   STAGE_WALL_TIME="$DEV_WALL_TIME" \
-    qwen_run_stage "PerTask-Impl-Redo-${task_id}-${redo_mode}" "$prompt" \
+    qwen_run_stage_quota_aware "$_qa_stage_label" "$_qa_reset_file" "$prompt" \
       ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _pt_rc=$?
+
+  # quota 検出（rc=99）: needs-quota-wait 遷移 + reset 永続化して呼び出し側へ 99 伝播（Phase 0 停止）。
+  if [ "$_pt_rc" = "99" ] && declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+    local _qa_epoch; _qa_epoch=$(cat "$_qa_reset_file" 2>/dev/null || echo "")
+    qa_handle_quota_exceeded "$NUMBER" "$_qa_stage_label" "$_qa_epoch"
+    rm -f "$_qa_reset_file"
+    pt_log "task=$task_id implementer-redo end rc=99 redo_mode=$redo_mode result=quota-exceeded" >> "$LOG"
+    return 99
+  fi
+  rm -f "$_qa_reset_file"
   _pt_status="$(qwen_classify_exit_code "$_pt_rc")"
 
   case "$_pt_status" in
@@ -248,8 +279,7 @@ run_per_task_implementer_redo() {
 #   5  = post-marker commit を marker 後に検出 + POST_MARKER_RECOVERY_MODE=fail-with-diagnostic
 #        （default）で停止（idd-claude #304）
 #   6  = turn 切れ枯渇（exit 53 起因の拡張リトライ後もなお exit 53 / idd-claude #442）
-#
-# Qwen 適応: idd-claude の rc=99（quota 超過）は返さない（quota-aware 未移植 / M6-2 で再配線）。
+#   99 = quota 超過（M6-2 配線済み / qa_handle_quota_exceeded で needs-quota-wait 遷移後に伝播）
 #
 # 戻り値 2 / 3 / 4 / 5 / 6 の使い分け:
 #   - rc=2: qwen プロセスが起動した後の異常終了（qwen crash / RESULT 行欠落 = 装飾起因 parse 失敗）。
@@ -407,21 +437,26 @@ run_per_task_reviewer() {
 
     # 同一 attempt 内で turn 切れ拡張リトライを最大 1 回まで回す内側ループ。
     # 反復上限を 2（初回 + 拡張リトライ 1 回）に固定し無限ループを防ぐ。
-    local _mt_inner
+    local _mt_inner _qa_reset_file _qa_stage_label
     for _mt_inner in 1 2; do
       _rev_rc=0
+      # qwen_run_stage_quota_aware（M6-2 配線）: quota 枯渇時に exit 99 を返す。
+      _qa_stage_label="PerTask-Rev-${task_id}-r${round}-a${attempt}-m${_mt_inner}"
+      _qa_reset_file="/tmp/qa-reset-${REPO_SLUG}-${NUMBER}-pt-rev-${task_id}-r${round}-a${attempt}-m${_mt_inner}-$(date +%Y%m%d-%H%M%S)"
       STAGE_MODEL="$REVIEWER_MODEL" \
       STAGE_MAX_TURNS="$_current_max_turns" \
       STAGE_WALL_TIME="$REVIEWER_WALL_TIME" \
-        qwen_run_stage "PerTask-Rev-${task_id}-r${round}-a${attempt}-m${_mt_inner}" "$prompt" \
+        qwen_run_stage_quota_aware "$_qa_stage_label" "$_qa_reset_file" "$prompt" \
           ${CLAUDE_HOOK_ARGS[@]+"${CLAUDE_HOOK_ARGS[@]}"} >/dev/null || _rev_rc=$?
 
       # turn 切れ（exit 53）起因の非ゼロ exit のみ、同一 round 内で 1 回だけ拡張 turn 予算で
       # 再実行する。Qwen 適応: idd-claude の NDJSON 後読み（reviewer_is_error_max_turns
       # <logfile> <offset>）を exit code 判定（reviewer_is_error_max_turns <rc>）に置換。
-      if [ "$_rev_rc" != "0" ] \
+      # rc=99（quota）は max-turns 扱いしない（idd-claude と同じく明示除外）。
+      if [ "$_rev_rc" != "0" ] && [ "$_rev_rc" != "99" ] \
          && [ "$_max_turns_retry_used" = "false" ] \
          && reviewer_is_error_max_turns "$_rev_rc"; then
+        rm -f "$_qa_reset_file"
         _max_turns_retry_used="true"
         _current_max_turns="$REVIEWER_MAX_TURNS_EXTENDED"
         # round / attempt / 拡張 turn 予算 / reason を 1 行で記録
@@ -434,9 +469,21 @@ run_per_task_reviewer() {
 
     case "$_rev_rc" in
       0)
+        rm -f "$_qa_reset_file"
         : # 正常終了 → parse へ
         ;;
+      99)
+        # quota 検出: needs-quota-wait 遷移 + reset 永続化して呼び出し側へ 99 伝播（Phase 0 停止）。
+        if declare -F qa_handle_quota_exceeded >/dev/null 2>&1; then
+          local _qa_epoch; _qa_epoch=$(cat "$_qa_reset_file" 2>/dev/null || echo "")
+          qa_handle_quota_exceeded "$NUMBER" "$_qa_stage_label" "$_qa_epoch"
+        fi
+        rm -f "$_qa_reset_file"
+        pt_log "task=$task_id reviewer end round=$round attempt=$attempt result=quota-exceeded → needs-quota-wait" >> "$LOG"
+        return 99
+        ;;
       *)
+        rm -f "$_qa_reset_file"
         # 拡張リトライ後も turn 切れ枯渇なら区別された return code 6
         # （per-task-reviewer-max-turns-exhausted）で escalation。それ以外の非ゼロ exit は
         # 従来どおり即 return 2（qwen crash / parse 失敗と同じ扱い）。

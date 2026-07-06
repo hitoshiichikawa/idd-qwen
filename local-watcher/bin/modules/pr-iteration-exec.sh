@@ -390,14 +390,16 @@ pi_build_iteration_prompt() {
 #     - `surpassedThreshold >= 0.9`（top-level の `surpassedThreshold` または
 #       `rate_limit_info.surpassedThreshold` のどちらかが 0.9 以上）
 #
-#   Qwen 適応（構造温存 / 現状 unreachable）:
-#     idd-claude では Claude Max 5h quota の警告イベントを検出していた。Qwen Code の
-#     stream-json は現状 `rate_limit_event` を emit しない（429/529 リトライは
-#     QWEN_CODE_UNATTENDED_RETRY=1 で CLI に委譲 / strategy.md §3）ため、本検出は実運用では
-#     発火しない **意図的な dead path** である。quota-aware（M6-2）移植時の再配線と、
-#     Qwen Code 側が同型イベントを emit する将来に備えて、フィルタ・呼び出し配線・
-#     soft-fail 分岐（pi_run_iteration の recover_status=soft-fail-commit:*）を idd-claude と
-#     1:1 で温存する（impl-pipeline.sh の quota rc=99 構造温存と同方針）。
+#   Qwen 適応（M6-2 配線済み / signal は Qwen では現状 dead）:
+#     idd-claude では Claude Max 5h quota の**事前警告**イベント（allowed_warning /
+#     surpassedThreshold >= 0.9）を検出し、quota 枯渇前に作業を auto-commit する soft-fail
+#     経路を持っていた。本フィルタ・pr-iteration.sh 側の pipe 配線（qwen stream → tee →
+#     pi_detect_quota_soft_fail → $pi_soft_fail_file）・soft-fail 分岐（pi_run_iteration の
+#     recover_status=soft-fail-commit:*）は M6-2 で idd-claude と 1:1 に**配線済み**である。
+#     ただし Qwen Code の stream-json は現状 `rate_limit_event` 警告を emit しない（429/529
+#     リトライは QWEN_CODE_UNATTENDED_RETRY=1 で CLI に委譲 / strategy.md §3）ため、本 filter は
+#     実運用では発火しない **signal-dead** 経路である（持続的枯渇は qa_detect_rate_limit の
+#     rc=99 経路が別途カバーする）。Qwen Code 側が同型イベントを emit する将来に備え配線を維持する。
 #
 #   この関数は `QUOTA_AWARE_ENABLED` 設定とは独立に呼ばれる（Req 5.1）。
 # ─────────────────────────────────────────────────────────────────────────────
