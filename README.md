@@ -7655,7 +7655,7 @@ impl PR の有無で分岐します:
 
 ## ライセンス
 
-MIT License（社内利用を想定した雛形。必要に応じて変更してください）
+MIT License（詳細は [LICENSE](./LICENSE) を参照）
 
 ---
 
@@ -7670,7 +7670,7 @@ MIT License（社内利用を想定した雛形。必要に応じて変更して
 
 ## ライセンス・謝辞
 
-- 本リポジトリは MIT License
+- 本リポジトリは MIT License（[LICENSE](./LICENSE)、Copyright (c) 2026 Hitoshi Ichikawa）
 - `repo-template/.qwen/rules/*.md` は [cc-sdd](https://github.com/gotalab/cc-sdd)
   （MIT License, Copyright gotalab）の rules / templates から adapt したもの。
   各ファイル冒頭に SPDX ヘッダと出典を明記
