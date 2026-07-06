@@ -580,6 +580,8 @@ bash .github/scripts/idd-qwen-labels.sh --repo owner/repo
 | `awaiting-slot` | 薄水色 (`c5def5`) | hot file 競合予防で同サイクル dispatch を見送り中（Phase E Path Overlap Checker が付与・自動除去）。Issue に適用 |
 | `blocked` | 濃赤 (`b60205`) | 依存 Issue 未 merge により auto-dev 進行不能（PM phase の Dependency Resolver Gate が付与）。Issue に適用 |
 | `hotfix` | 橙赤 (`d93f0b`) | hotfix 優先処理対象。Dispatcher が候補を Issue 番号昇順（FIFO）で処理する際、本ラベル付き Issue を非 hotfix より先に投入する。人間が手動付与。Issue に適用 |
+| `needs-security-fix` | 赤系 (`d73a4a`) | 【PR 用】 Security Review strict モード（#281）で severity 閾値以上の検出により付与される。手動剥がしで override 可 |
+| `needs-merge-gate-attention` | 薄橙 (`f9d0c4`) | 【PR 用】 `qwen-review` が required だが adjudicator も catch-up も発火せず merge gate を満たせない停滞状態（#412） |
 
 #### 手動で作成する場合
 
@@ -600,6 +602,8 @@ gh label create st-failed               --repo owner/repo --color d73a4a --descr
 gh label create awaiting-slot           --repo owner/repo --color c5def5 --description "hot file 競合予防で同サイクル dispatch を見送り中（Phase E Path Overlap Checker が付与・除去）"
 gh label create blocked                 --repo owner/repo --color b60205 --description "【Issue 用】 依存 Issue 未 merge により auto-dev 進行不能"
 gh label create hotfix                  --repo owner/repo --color d93f0b --description "【Issue 用】 hotfix 優先処理対象（Dispatcher が非 hotfix より先に投入）"
+gh label create needs-security-fix      --repo owner/repo --color d73a4a --description "【PR 用】 Security Review strict モード（#281）で severity 閾値以上の検出により付与される。手動剥がしで override 可"
+gh label create needs-merge-gate-attention --repo owner/repo --color f9d0c4 --description "【PR 用】 qwen-review が required だが adjudicator も catch-up も発火せず merge gate を満たせない停滞状態（#412）"
 ```
 
 #### Branch protection（任意）
@@ -1516,7 +1520,7 @@ idd-qwen は基本フロー（Triage → 実装 → PR 作成）以外の機能�
 | **Failed Recovery Processor**（`qwen-failed` ラベル付き Issue + auto-merge 待ち PR の CI error を fresh Qwen session で自動解析・修正する Processor。Issue 単位の **通算 4 回** attempt budget と同原因再発 + 無進捗の **no-progress ガード**で quota 燃焼と多重ループを必ず終端させる。**Reviewer 内部試行・pr-iteration との独立カウンタ**。state は `$HOME/.qwen-issue-watcher/failed-recovery/<repo-slug>/<issue>.json` に atomic write。**`FAILED_RECOVERY_ENABLED=true` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価（既存 `qwen-failed` 手動運用と等価）。終端時は `qwen-failed` ラベル据え置きで手動レビューへエスカレーション） | `FAILED_RECOVERY_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ起動 | **前提**: `FULL_AUTO_ENABLED=true`（#348 kill switch との AND 評価）。**前提**: `qwen` CLI が watcher 実行環境に**インストール・認証済み**であること。推奨: `FAILED_RECOVERY_MAX_ATTEMPTS`（既定 `4` / 通算 attempt 上限）、`FAILED_RECOVERY_MAX_TURNS`（既定 `60` / qwen session `--max-session-turns` 上限）、`FAILED_RECOVERY_DEV_MODEL`（既定 `${DEV_MODEL:-qwen3-coder-plus}`）、`FAILED_RECOVERY_MAX_PRS`（既定 `3` / 1 サイクル走査件数）、`FAILED_RECOVERY_GIT_TIMEOUT`（既定 `60` 秒）、`FAILED_RECOVERY_STATE_DIR`（既定 `$HOME/.qwen-issue-watcher/failed-recovery/<repo-slug>` / 通常変更不要） | Failed Recovery Processor (#359) | #359 |
 | **Stale Pickup Reaper**（watcher セッションがクラッシュ / OOM / マシン再起動などで異常終了した結果、`qwen-picked-up` / `qwen-claimed` ラベルが Issue に残り続けて dispatcher が「処理中」とみなして候補から永久除外する停止状態を自動回復させる Processor。3 観点 AND 判定（marker 経過時間が閾値超 + 該当 slot ロック非保持 + watcher セッション不在）で **非アクティブ確定** のときのみ pickup ラベルを除去し `auto-dev` 状態へ戻す。impl branch は触らず温存し、次サイクルで dispatcher が impl-resume として再 pickup する。state は `$HOME/.qwen-issue-watcher/stale-pickup/<repo-slug>/<issue>.json` に atomic write。**`STALE_PICKUP_REAPER_ENABLED=true` 単独 opt-in**（`FULL_AUTO_ENABLED` 配下に **入らない** / 二重 opt-in 不要 / ラベル除去のみで qwen 起動・コード変更・push を行わないため）。`qwen-failed` ラベル付き Issue は対象外（Failed Recovery Processor #359 の領分） / `needs-decisions` / `awaiting-design-review` / `needs-quota-wait` / `blocked` / `hold` / `staged-for-release` 等の人間判断待ち・正当な待機状態ラベル付き Issue は対象外。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価） | `STALE_PICKUP_REAPER_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化 | 推奨: `STALE_PICKUP_REAPER_THRESHOLD_MINUTES`（既定 `45` / pickup ラベル滞留閾値・分単位 / 非整数 / `<=0` は既定 45 にフォールバック）、`STALE_PICKUP_REAPER_MAX_ISSUES`（既定 `20` / 1 サイクル走査件数上限）、`STALE_PICKUP_REAPER_GH_TIMEOUT`（既定 `60` / gh 呼び出しごとの timeout 秒）、`STALE_PICKUP_REAPER_STATE_DIR`（既定 `$HOME/.qwen-issue-watcher/stale-pickup/<repo-slug>` / 通常変更不要） | Stale Pickup Reaper (#379) | #379 |
 | **needs-decisions Auto-Continue**（Triage / PM が出力した `decisions[].classification` タグに基づき、`needs-decisions` 状態の Issue のうち `safe` 分類（PM 第一推奨あり + 機密 / コンプラ / 不可逆 / 外部影響のいずれにも該当しない）のみを **PM の第一推奨**で自動続行させる Processor。判定順序は **kill switch → mode → classification → recommendation** の 4 段で、auto-continue 時は `qwen-claimed` のみ除去（`needs-decisions` ラベル不付与）+ Issue コメント 1 件（採用 recommendation + mode + classification + 監査用 fingerprint）投稿で次サイクル再 pickup に戻す。**`human-only` 分類はモードによらず絶対停止**（hard safety boundary）/ 分類欠落 / 混在 / jq 失敗 / Triage JSON 不在もすべて `human-only` 扱いで halt。**`NEEDS_DECISIONS_MODE != all-human` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時 / 既定 `all-human` 時は gh API 呼び出しゼロで本機能導入前と完全に等価） | `NEEDS_DECISIONS_MODE` | `all-human` | `all-human` / `classified` / `all-auto` の 3 値厳密一致のみ有効。それ以外（未設定 / 空文字 / `Classified` / `auto` / 大文字小文字違い / 前後空白付き / typo）はすべて安全側 `all-human` に正規化（=`needs-decisions` 自動続行は発火しない）。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ起動 | **前提**: `FULL_AUTO_ENABLED=true`（[#348 kill switch](#full-auto-kill-switch) との AND 評価）。**前提**: Triage / PM agent が `decisions[].classification` を出力していること（`triage-prompt.tmpl` / `.qwen/agents/product-manager.md` で文書化済）。`classified` = `safe` のみ自動続行（推奨）/ `all-auto` = 全 `safe` を自動続行（危険 / 明示 opt-in） | needs-decisions Auto-Continue (#362) | #362, #348 |
-| **Security Review strict モード**（advisory 経路を温存したまま、severity 閾値以上の検出時に `needs-security-fix` + `needs-iteration` をペア付与して PR Iteration Processor #26 の自動反復動線に乗せる） | `SECURITY_REVIEW_MODE` | `advisory` | `=strict` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `Strict` / `STRICT` / 前後空白付き / typo）は WARN 1 行 + `advisory` fallback | **前提**: `SECURITY_REVIEW_ENABLED=true`（本機能の起動 gate）。**前提**: `needs-security-fix` ラベルを当該 repo に作成済みであること（**`.github/scripts/idd-qwen-labels.sh` には未収録**のため `gh label create needs-security-fix --color d73a4a --description "Security Review strict モード検出"` 等で手動作成する）。推奨: `SECURITY_REVIEW_BLOCK_LABEL`（既定 `needs-security-fix`、付与ラベル名 override） | strict モード（#281） | #281 |
+| **Security Review strict モード**（advisory 経路を温存したまま、severity 閾値以上の検出時に `needs-security-fix` + `needs-iteration` をペア付与して PR Iteration Processor #26 の自動反復動線に乗せる） | `SECURITY_REVIEW_MODE` | `advisory` | `=strict` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `Strict` / `STRICT` / 前後空白付き / typo）は WARN 1 行 + `advisory` fallback | **前提**: `SECURITY_REVIEW_ENABLED=true`（本機能の起動 gate）。**前提**: `bash .github/scripts/idd-qwen-labels.sh --force` で `needs-security-fix` ラベルを作成済みであること（同スクリプトに収録済み）。推奨: `SECURITY_REVIEW_BLOCK_LABEL`（既定 `needs-security-fix`、付与ラベル名 override） | strict モード（#281） | #281 |
 | **Security Review strict severity 閾値**（strict モードでマージ阻害ラベルを付与する severity 下限。critical > high > medium > low > info の ordinal） | `SECURITY_REVIEW_BLOCK_SEVERITY` | `high` | 許容値は lowercase 厳密一致の `critical` / `high` / `medium` / `low` / `info` の 5 値。それ以外（大文字混在 / typo / 前後空白付き）は WARN 1 行 + `high` fallback | **前提**: `SECURITY_REVIEW_MODE=strict`（advisory 経路では参照されない） | strict モード（#281） | #281 |
 | **Feature Flag Protocol**（未完成機能を flag 裏で main にマージできる規約。Implementer / Reviewer が宣言を読んで挙動切替） | `QWEN.md` の `## Feature Flag Protocol` 節（**env var ではない**） | 宣言なし = `opt-out` | `QWEN.md` の宣言節で `**採否**: opt-in` を **lowercase 厳密一致**で記述。`Opt-In` / `opt_in` / `enabled` 等の typo は opt-out として解釈（安全側に倒す） | — | Feature Flag Protocol | #23 |
 | **Scaffolding Health Gate の停止挙動**（`.qwen/agents` `.qwen/rules` 足場欠落検出時に agent stage を止めるか否か。検査・WARN・可視シグナルは常時稼働で、**停止のみ**が opt-in） | `SCAFFOLDING_HEALTH_HALT` | `off`（= 可視化のみ・進行継続） | `=on` 厳密一致のときのみ HALT（claim 系ラベル除去で人間判断待ちへ遷移）。それ以外（未設定 / `off` / `true` / `On` / typo）はすべて既定の可視化のみとして解釈（安全側に倒す） | — | Scaffolding Health Gate / doctor (#238) | #238 |
@@ -3116,8 +3120,8 @@ design.md / requirements.md / tasks.md の確定事項変更を要し、impl PR 
 5. **停滞 PR 可視化**: `qwen-review` を required status に追加した後、adjudicator も catch-up も
    発火せず `qwen-review` が publish されない PR は `needs-merge-gate-attention` ラベルが
    付与され、`cron.log` に `merge-gate-visibility: PR #<N> 停滞検知` の 1 行ログが残ります
-   （ラベル自体は `.github/scripts/idd-qwen-labels.sh` に未追加のため、利用前に手動作成するか
-   同スクリプトへの追加を待つ必要があります）。停滞時の推奨対応は次のいずれかです:
+   （ラベル自体は `.github/scripts/idd-qwen-labels.sh` に収録済み。既存 repo で未作成の場合は
+   `bash .github/scripts/idd-qwen-labels.sh --force` を実行してください）。停滞時の推奨対応は次のいずれかです:
    - `PR_REVIEWER_ENABLED=false` のまま `qwen-review` を required にしている →
      `PR_REVIEWER_ENABLED=true` を有効化して adjudicator 経路を発火させる
    - `PR_REVIEWER_STATUS_CHECK_ENABLED=true` AND `FULL_AUTO_ENABLED=true` の AND 二重 opt-in が
@@ -3837,9 +3841,7 @@ strict 検出時に open PR へ以下 **2 枚をペア付与**します（既存
 idd-claude #26 の動線に乗せるため）:
 
 - `needs-security-fix`（既定 / `SECURITY_REVIEW_BLOCK_LABEL` で名称 override 可。strict 検出を
-  示すマーカーラベル。**本ラベルは現時点で `.github/scripts/idd-qwen-labels.sh` に未追加**
-  のため、strict モードを利用する場合は運用者が手動でラベルを作成するか、同スクリプトへの
-  追加を待つ必要があります）
+  示すマーカーラベル。`.github/scripts/idd-qwen-labels.sh` に収録済み）
 - `needs-iteration`（ハードコード。PR Iteration Processor idd-claude #26 が拾って Qwen 経由で
   自動反復対応する起動条件）
 
@@ -3856,9 +3858,9 @@ SHA に対してはマーカーコメントによる重複防止が効くため�
 #### 有効化に伴う準備
 
 - **ラベル作成**: strict モードを利用する場合は `needs-security-fix` ラベルを当該 repo に
-  作成してください（`.github/scripts/idd-qwen-labels.sh` に未追加のため、`gh label create` 等で
-  手動作成するか、同スクリプトへの追加を待つ必要があります。既存ラベル定義は一切変更されません）。
-  advisory 経路のみを利用する場合は本ラベルは不要です。
+  作成済みであること（`.github/scripts/idd-qwen-labels.sh` に収録済みのため、既存 repo で未作成
+  の場合は `bash .github/scripts/idd-qwen-labels.sh --force` を実行してください。既存ラベル
+  定義は一切変更されません）。advisory 経路のみを利用する場合は本ラベルは不要です。
 - **既存 env / 既存ラベル / cron / exit code は不変**: `SECURITY_REVIEW_MODE` を明示設定しない
   運用環境では advisory 固定の挙動を維持します。既存の cron / launchd 登録文字列、既存ラベル
   遷移、既存 exit code の意味はいずれも変更されません。

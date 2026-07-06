@@ -917,7 +917,7 @@ SECURITY_REVIEW_MODE="${SECURITY_REVIEW_MODE:-advisory}"
 #     出した上で既定 high に倒す（Req 2.4 safe-fallback）
 SECURITY_REVIEW_BLOCK_SEVERITY="${SECURITY_REVIEW_BLOCK_SEVERITY:-high}"
 # SECURITY_REVIEW_BLOCK_LABEL: strict 検出時に対象 PR へ付与するマージ阻害ラベル名。
-#   - 既定値: needs-security-fix（.github/scripts/idd-qwen-labels.sh に M6-4 で追加予定）
+#   - 既定値: needs-security-fix（.github/scripts/idd-qwen-labels.sh に収録済み）
 #   - 運用者が既存ラベルへ振り替えたい場合の override 経路として env 化
 #   - `needs-iteration` は PR Iteration Processor (#26) 動線連携のため常時セットで付与され、
 #     本 env では制御しない（ハードコード）
