@@ -466,6 +466,150 @@ if grep -q "remove-label blocked" "$GH_CALL_LOG"; then _bad "C4 cycle member blo
 if grep -q "add-label needs-decisions" "$GH_CALL_LOG"; then _ok "C4 cycle escalated to needs-decisions"; else _bad "C4 cycle escalate"; fi
 export FULL_AUTO_ENABLED=false DEP_AUTO_UNBLOCK_ENABLED=false
 
+# ═════════════════════════════════════════════════════════════════════════════
+# Group S: stage quota rc=99 rewiring 統合（M6-2 / Issue #78）
+#   fake qwen が quota 枯渇 stream を返す → 各ステージ runner が
+#   qwen_run_stage_quota_aware → qa_run_qwen_stage 経由で rc=99 を受け、
+#   qa_handle_quota_exceeded で needs-quota-wait 遷移する（Phase 0 停止）。
+#   runner モジュールは各サブシェルで隔離 source する（親の Group Q/N/D/C を汚さない）。
+#   core_utils.sh / quota-aware.sh は driver 冒頭で source 済み（fork で継承される）。
+# ═════════════════════════════════════════════════════════════════════════════
+echo "== Group S: stage quota rc=99 rewiring (M6-2 #78) =="
+
+# fake qwen（quota 枯渇 stream / 正常 stream）を $_FAKE_BIN に設置。runner は core_utils.sh の
+# qwen_run_stage → ${QWEN_BIN} 経由でこれを起動する。
+cat > "$_FAKE_BIN/qwen-quota" <<'FQ'
+#!/usr/bin/env bash
+# 引数は無視し、持続的レート制限（429）を示す stream-json を emit する。
+printf '%s\n' '{"type":"system","subtype":"init","model":"x"}'
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"api_error_status":429,"result":"429 Too Many Requests"}'
+exit 0
+FQ
+cat > "$_FAKE_BIN/qwen-ok" <<'FQ'
+#!/usr/bin/env bash
+# quota なしの正常 stream（rate limit を装う散文を含めても検出されないことの確認用）。
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"added rate limit handling"}'
+exit 0
+FQ
+chmod +x "$_FAKE_BIN/qwen-quota" "$_FAKE_BIN/qwen-ok"
+
+# runner が参照する共通 config（export して subshell へ継承させる）。
+export DEV_MODEL="dev-x" DEV_MAX_TURNS="40" DEV_WALL_TIME="15m"
+export TRIAGE_MODEL="tri-x" TRIAGE_MAX_TURNS="20" TRIAGE_WALL_TIME="10m"
+export REVIEWER_MODEL="rev-x" REVIEWER_MAX_TURNS="30" REVIEWER_MAX_TURNS_EXTENDED="60" REVIEWER_WALL_TIME="10m"
+export REPO_DIR="$_TMP_ROOT/repo-s"; export SPEC_DIR_REL="docs/specs/1-x"
+mkdir -p "$REPO_DIR/$SPEC_DIR_REL"
+
+# S1: per-task Implementer（per-task-loop-exec.sh の run_per_task_implementer）— quota → rc=99
+_s1_gh="$_TMP_ROOT/s1-gh.log"
+_s1_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-quota" GH_CALL_LOG="$_s1_gh" NUMBER=701 \
+         QUOTA_AWARE_ENABLED=true QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s1-qr.json" \
+         LOG="$_TMP_ROOT/s1.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s1_gh"
+  # shellcheck source=/dev/null
+  . "$_MOD/per-task-loop-exec.sh"
+  pt_log() { :; }; mark_issue_failed() { :; }
+  build_per_task_implementer_prompt() { printf 'P %s\n' "$1"; }
+  _rc=0; run_per_task_implementer "1.1" >/dev/null 2>&1 || _rc=$?
+  printf 'rc=%s nqw=%s' "$_rc" "$(grep -c 'add-label needs-quota-wait' "$_s1_gh" 2>/dev/null || true)"
+)
+_assert_contains "S1 per-task implementer quota → rc=99" "$_s1_out" "rc=99"
+_assert_contains "S1 per-task implementer → needs-quota-wait 付与" "$_s1_out" "nqw=1"
+
+# S2: Triage（slot-worker.sh の _triage_attempt plain）— quota → rc=99
+_s2_gh="$_TMP_ROOT/s2-gh.log"
+_s2_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-quota" GH_CALL_LOG="$_s2_gh" NUMBER=702 \
+         QUOTA_AWARE_ENABLED=true QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s2-qr.json" \
+         LOG="$_TMP_ROOT/s2.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s2_gh"
+  # shellcheck source=/dev/null
+  . "$_MOD/slot-worker.sh"
+  _triage_ingest_result() { return 0; }
+  _rc=0; _triage_attempt plain "TRIAGE PROMPT" "$_TMP_ROOT/s2-triage.json" >/dev/null 2>&1 || _rc=$?
+  printf 'rc=%s nqw=%s' "$_rc" "$(grep -c 'add-label needs-quota-wait' "$_s2_gh" 2>/dev/null || true)"
+)
+_assert_contains "S2 Triage quota → rc=99" "$_s2_out" "rc=99"
+_assert_contains "S2 Triage → needs-quota-wait 付与" "$_s2_out" "nqw=1"
+
+# S3: impl-pipeline Developer（StageA inline 配線）— qwen_run_stage_quota_aware "StageA" → rc=99 →
+#     qa_handle_quota_exceeded "StageA" が needs-quota-wait 遷移（run_impl_pipeline は重量級の
+#     ため、Stage A inline 分岐が実行する 2 操作を等価に検証する）。
+_s3_gh="$_TMP_ROOT/s3-gh.log"
+_s3_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-quota" GH_CALL_LOG="$_s3_gh" NUMBER=703 \
+         QUOTA_AWARE_ENABLED=true QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s3-qr.json" \
+         LOG="$_TMP_ROOT/s3.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s3_gh"
+  _reset="$_TMP_ROOT/s3-reset"; _rc=0
+  STAGE_MODEL="$DEV_MODEL" STAGE_MAX_TURNS="$DEV_MAX_TURNS" STAGE_WALL_TIME="$DEV_WALL_TIME" \
+    qwen_run_stage_quota_aware "StageA" "$_reset" "STAGE A PROMPT" >/dev/null 2>&1 || _rc=$?
+  _nqw=0
+  if [ "$_rc" = "99" ]; then
+    qa_handle_quota_exceeded "$NUMBER" "StageA" "$(cat "$_reset" 2>/dev/null || true)" >/dev/null 2>&1 || true
+    _nqw=$(grep -c 'add-label needs-quota-wait' "$_s3_gh" 2>/dev/null || true)
+  fi
+  printf 'rc=%s nqw=%s stagelbl=%s' "$_rc" "$_nqw" "$(grep -c 'StageA' "$_s3_gh" 2>/dev/null || true)"
+)
+_assert_contains "S3 impl-pipeline StageA quota → rc=99" "$_s3_out" "rc=99"
+_assert_contains "S3 impl-pipeline StageA → needs-quota-wait 付与" "$_s3_out" "nqw=1"
+_assert_not_contains "S3 StageA escalation は StageA label 参照" "$_s3_out" "stagelbl=0"
+
+# S4: Reviewer（impl-pipeline-review.sh の run_reviewer_stage）— quota → rc=99
+_s4_gh="$_TMP_ROOT/s4-gh.log"
+_s4_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-quota" GH_CALL_LOG="$_s4_gh" NUMBER=704 \
+         QUOTA_AWARE_ENABLED=true QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s4-qr.json" \
+         LOG="$_TMP_ROOT/s4.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s4_gh"
+  # shellcheck source=/dev/null
+  . "$_MOD/impl-pipeline-review.sh"
+  build_reviewer_prompt() { printf 'REVIEW round %s\n' "$1"; }
+  rs_record_reviewer() { printf 'RS_REVIEWER %s\n' "$*" >> "$_s4_gh"; }
+  _rc=0; run_reviewer_stage 1 >/dev/null 2>&1 || _rc=$?
+  printf 'rc=%s nqw=%s rs=%s' "$_rc" \
+    "$(grep -c 'add-label needs-quota-wait' "$_s4_gh" 2>/dev/null || true)" \
+    "$(grep -c 'RS_REVIEWER independent quota' "$_s4_gh" 2>/dev/null || true)"
+)
+_assert_contains "S4 Reviewer quota → rc=99" "$_s4_out" "rc=99"
+_assert_contains "S4 Reviewer → needs-quota-wait 付与" "$_s4_out" "nqw=1"
+_assert_contains "S4 Reviewer → run-summary quota 記録" "$_s4_out" "rs=1"
+
+# S5: no-false-positive — QUOTA_AWARE_ENABLED=true + 正常 stream → rc=0（検出なし / 遷移なし）
+_s5_gh="$_TMP_ROOT/s5-gh.log"
+_s5_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-ok" GH_CALL_LOG="$_s5_gh" NUMBER=705 \
+         QUOTA_AWARE_ENABLED=true QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s5-qr.json" \
+         LOG="$_TMP_ROOT/s5.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s5_gh"
+  # shellcheck source=/dev/null
+  . "$_MOD/per-task-loop-exec.sh"
+  pt_log() { :; }; mark_issue_failed() { :; }
+  build_per_task_implementer_prompt() { printf 'P %s\n' "$1"; }
+  _rc=0; run_per_task_implementer "1.1" >/dev/null 2>&1 || _rc=$?
+  printf 'rc=%s nqw=%s' "$_rc" "$(grep -c 'add-label needs-quota-wait' "$_s5_gh" 2>/dev/null || true)"
+)
+_assert_contains "S5 正常 stream → rc=0（quota 誤検出なし）" "$_s5_out" "rc=0"
+_assert_contains "S5 正常 stream → needs-quota-wait 非付与" "$_s5_out" "nqw=0"
+
+# S6: opt-out 等価 — QUOTA_AWARE_ENABLED=false + quota stream → rc=0 パススルー（遷移なし）
+_s6_gh="$_TMP_ROOT/s6-gh.log"
+_s6_out=$(
+  export QWEN_BIN="$_FAKE_BIN/qwen-quota" GH_CALL_LOG="$_s6_gh" NUMBER=706 \
+         QUOTA_AWARE_ENABLED=false QUOTA_RESET_STATE_FILE="$_TMP_ROOT/s6-qr.json" \
+         LOG="$_TMP_ROOT/s6.log"
+  rm -f "$QUOTA_RESET_STATE_FILE"; : > "$_s6_gh"
+  # shellcheck source=/dev/null
+  . "$_MOD/per-task-loop-exec.sh"
+  pt_log() { :; }; mark_issue_failed() { :; }
+  build_per_task_implementer_prompt() { printf 'P %s\n' "$1"; }
+  _rc=0; run_per_task_implementer "1.1" >/dev/null 2>&1 || _rc=$?
+  printf 'rc=%s nqw=%s' "$_rc" "$(grep -c 'add-label needs-quota-wait' "$_s6_gh" 2>/dev/null || true)"
+)
+_assert_contains "S6 opt-out passthrough → rc=0（fake qwen exit 0）" "$_s6_out" "rc=0"
+_assert_contains "S6 opt-out → needs-quota-wait 非付与（既存挙動互換）" "$_s6_out" "nqw=0"
+
 # ─── summary ───
 echo ""
 echo "════════════════════════════════════════"

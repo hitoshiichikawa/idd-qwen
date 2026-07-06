@@ -268,9 +268,11 @@ qa_detect_rate_limit() {
 }
 
 # 1 ステージ分の qwen 実行を横断ラップする Stage Wrapper（idd-claude qa_run_claude_stage の
-# Qwen 版 / 命名置換表 claude→qwen）。全 wrapper の qwen_run_stage → 本 wrapper 再配線は本 Issue
-# のスコープ外（slot-worker / per-task-loop / impl-pipeline は qwen_run_stage 直呼び / 申し送り）。
-# 本関数は parity のため提供し、failed-recovery は独自 wrapper + qa_detect_rate_limit を使う。
+# Qwen 版 / 命名置換表 claude→qwen）。M6-2（#78）で全ステージ（Triage / design / per-task
+# implementer|redo|reviewer / impl-pipeline StageA〜C / Reviewer / Debugger）を core_utils.sh の
+# qwen_run_stage_quota_aware 経由で本 wrapper に **配線済み**。本 wrapper は内側コマンド（tee 抑止版
+# qwen_run_stage）を tee + qa_detect_rate_limit へ通し、quota 検出時に exit 99 を返す。
+# failed-recovery は独自 wrapper + qa_detect_rate_limit を使う（qa_run_qwen_stage は経由しない）。
 #
 # 引数: <stage_label> <reset_file> -- <cmd...>
 # Returns:
