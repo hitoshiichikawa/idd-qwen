@@ -1,0 +1,3 @@
+## Design Review
+
+判定を書きましたが VERDICT 行を出し忘れました（parse 失敗を誘発するケース）。

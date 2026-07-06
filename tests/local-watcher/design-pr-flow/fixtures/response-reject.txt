@@ -1,0 +1,16 @@
+## Design Review
+
+### AC カバレッジ
+- 該当: reject
+- 根拠: requirements.md の numeric ID 2.4 が design.md / tasks.md のいずれにも現れない。
+
+### design⇄tasks 整合
+- 該当: approve
+- 根拠: Components は _Boundary:_ に反映済み。
+
+### Traceability
+- 該当: approve
+- 根拠: 参照 ID は全て実在。
+
+## Verdict
+VERDICT: reject
