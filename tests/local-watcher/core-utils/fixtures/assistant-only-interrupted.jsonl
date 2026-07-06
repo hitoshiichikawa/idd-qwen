@@ -1,0 +1,4 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Models an interrupted session (SIGINT / exit 130): assistant text streamed but no terminal `result` event. Re-validate against real Qwen Code output.
+{"type":"system","subtype":"init","model":"qwen3-coder-plus","session_id":"sess-0003"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Part one. "}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Part two."}]}}

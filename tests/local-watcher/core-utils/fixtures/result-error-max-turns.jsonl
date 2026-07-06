@@ -1,0 +1,4 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Models a max-turns error result (in-stream signal; Qwen also reports this via exit code 53). Re-validate against real Qwen Code output.
+{"type":"system","subtype":"init","model":"qwen3-coder-plus","session_id":"sess-0002"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working..."}]}}
+{"type":"result","subtype":"error_max_turns","is_error":true,"result":"","num_turns":53}

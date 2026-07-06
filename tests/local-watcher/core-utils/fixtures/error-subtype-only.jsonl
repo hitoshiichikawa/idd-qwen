@@ -1,0 +1,4 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Result event whose `subtype` is an error variant but which omits the `is_error` field, to exercise the subtype-based error branch independently. Re-validate against real Qwen Code output.
+{"type":"system","subtype":"init","model":"qwen3-coder-plus"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"attempting"}]}}
+{"type":"result","subtype":"error_max_tool_calls","result":"tool call ceiling reached"}

@@ -1,0 +1,7 @@
+# synthetic fixture — NOT captured from a real qwen CLI. Interleaves non-JSON / broken-JSON noise with valid events to exercise `try fromjson catch empty` resilience. Re-validate against real Qwen Code output.
+{"type":"system","subtype":"init","model":"qwen3-coder-plus"}
+this is not json at all
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}
+{garbage broken json line without closing brace
+{"type":"result","subtype":"success","is_error":false,"result":"Done despite noise.","num_turns":2}
+trailing garbage line after result
