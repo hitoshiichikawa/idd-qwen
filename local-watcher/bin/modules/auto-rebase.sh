@@ -188,7 +188,7 @@ ar_build_prompt() {
 #       `timeout $AUTO_REBASE_MAX_TURNS_SEC` ラッパーは撤去（watcher-config.sh の
 #       AUTO_REBASE_WALL_TIME 新設コメント参照）。
 #     - exit code は rc=124（外側 timeout 互換の慣習値）のみ timeout として即
-#       escalate し、それ以外（53=max-turns / 55=max-tool-calls / 130=interrupted /
+#       escalate し、それ以外（53=max-turns / 55=budget-exceeded / 130=interrupted /
 #       その他非 0 含む）は idd-claude と同じく **working tree の実状態**（dirty /
 #       before==after / 祖先関係）を真実源として後段の状態検査で判定する。ターン上限
 #       到達でも rebase 自体が完了していれば成功として扱える（idd-claude の

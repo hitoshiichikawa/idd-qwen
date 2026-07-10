@@ -11,7 +11,7 @@
 #
 #   検証観点（Issue #53 受入基準）:
 #     A. fr_invoke_qwen の exit code 由来分類（fake qwen を PATH shadow で駆動）:
-#        exit 0=success / 1=即時失敗(98) / 53=max-turns→通常(53) / 55=max-tool-calls→通常(55) /
+#        exit 0=success / 1=即時失敗(98) / 53=max-turns→通常(53) / 55=budget-exceeded→通常(55) /
 #        1+tool_use=通常(1)。53/55 が「即時失敗ではなくリトライ推奨の通常失敗」に分類される系。
 #     B. fr_classify_immediate_failure の純粋関数レベル分岐（exit code 統合の網羅）。
 #     C. attempt budget: MAX_ATTEMPTS 未満 → 自動リトライ（qwen-failed 据え置き・attempt++）、
@@ -190,7 +190,7 @@ echo "=== Part A: fr_invoke_qwen — exit code 由来の即時失敗 / 通常失
   _assert_eq "exit 0 (success) → fr_invoke_qwen 0" "0" "$(_run_invoke 0 0)"
   _assert_eq "exit 1 + 無 tool_use + 短時間 → 即時失敗 98" "98" "$(_run_invoke 1 0)"
   _assert_eq "exit 53 (ターン上限) → 通常失敗 53（即時失敗 98 に落ちない）" "53" "$(_run_invoke 53 0)"
-  _assert_eq "exit 55 (ツールコール上限) → 通常失敗 55" "55" "$(_run_invoke 55 0)"
+  _assert_eq "exit 55 (budget 上限) → 通常失敗 55" "55" "$(_run_invoke 55 0)"
   _assert_eq "exit 1 + tool_use 観測 → 通常失敗 1（既存ヒューリスティック温存）" "1" "$(_run_invoke 1 1)"
 
   # 観測ログ（fr_log は stdout へ出力）に status=<分類> が残ること

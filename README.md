@@ -2899,11 +2899,10 @@ watcher は対象 PR の既存コメント群を `gh api .../issues/<n>/comments
 | `PR_REVIEWER_STDERR_ARTIFACT_DIR` | `$HOME/.qwen-issue-watcher/pr-reviewer-artifacts` | `exec-failed` 時の stderr 全文を保存する artifact ディレクトリ。空文字なら保存 skip |
 | `PR_REVIEWER_STDERR_ARTIFACT_MAX_BYTES` | `1048576` | artifact 保存上限（バイト）。これを超える stderr は末尾優先で truncate して保存する。不正値は既定 1MB に正規化 |
 
-qwen 実行が非ゼロで終了した場合、`qwen_classify_exit_code`（`53`=max-turns / `55`=max-tool-calls /
-`130`=interrupted / それ以外=error）で分類してログに記録します。なお Qwen Code 公式仕様では
-exit 55 は budget 超過（`FatalBudgetExceededError`）の共用コードで、`--max-tool-calls` だけで
-なく `--max-wall-time` 超過でも返るため、ログの `max-tool-calls` 分類は実際にはウォールタイム
-超過を指している場合があります。いずれの分類も `exec-failed`
+qwen 実行が非ゼロで終了した場合、`qwen_classify_exit_code`（`53`=max-turns / `55`=budget-exceeded /
+`130`=interrupted / それ以外=error）で分類してログに記録します。exit 55 は Qwen Code 公式仕様の
+budget 超過（`FatalBudgetExceededError`）に対応し、`--max-tool-calls` と `--max-wall-time`
+いずれの超過でも返ります。いずれの分類も `exec-failed`
 として扱われ、下記のリトライ抑止・`PR_REVIEWER_ADJUDICATOR_FALLBACK_ON_FAIL` の対象になります。
 
 ### exec-failed リトライ抑止 (#403)
@@ -3359,8 +3358,8 @@ gate ON 時、watcher cron tick の dispatcher で `process_qwen_review_status_c
    永久 BLOCKED を回避）。この保守的 approve は **spec 本文取得が成功している場合に限定**され、
    spec 本文取得不能は前項の fail-closed が適用されます。スタイル違反 / 命名 / typo / 表記揺れを
    理由とした `reject` は禁止されます。qwen 実行が非ゼロ終了した場合は
-   `qwen_classify_exit_code`（53=max-turns / 55=max-tool-calls（budget 超過。`--max-wall-time`
-   超過も同一コード）/ 130=interrupted / それ以外=error）で分類してログに記録しますが、単発判定で拡張リトライを持たないため、いずれの
+   `qwen_classify_exit_code`（53=max-turns / 55=budget-exceeded（`--max-tool-calls` /
+   `--max-wall-time` 超過）/ 130=interrupted / それ以外=error）で分類してログに記録しますが、単発判定で拡張リトライを持たないため、いずれの
    非ゼロ終了も `qwen-review = pending` 据え置きに集約されます（次サイクルで再試行）。
 6. **`qwen-review` status publish**:
    - `verdict=approve` → `qwen-review = success`

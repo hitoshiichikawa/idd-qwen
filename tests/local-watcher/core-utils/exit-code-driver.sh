@@ -10,7 +10,7 @@
 #   任意の exit code を返させる方式で mock する（Issue #39 受入基準）。
 #
 #   検証観点:
-#     - exit code 53=max-turns / 55=max-tool-calls / 130=interrupted / 0=success /
+#     - exit code 53=max-turns / 55=budget-exceeded / 130=interrupted / 0=success /
 #       その他=error の分類
 #     - qwen_run_stage が fake qwen の exit code をそのまま透過する
 #     - 契約どおりの引数（--approval-mode yolo / --model / --max-session-turns /
@@ -61,7 +61,7 @@ _assert_eq() {
 echo "=== qwen_classify_exit_code ==="
 _assert_eq "0 → success"            "success"        "$(qwen_classify_exit_code 0)"
 _assert_eq "53 → max-turns"         "max-turns"      "$(qwen_classify_exit_code 53)"
-_assert_eq "55 → max-tool-calls"    "max-tool-calls" "$(qwen_classify_exit_code 55)"
+_assert_eq "55 → budget-exceeded"  "budget-exceeded" "$(qwen_classify_exit_code 55)"
 _assert_eq "130 → interrupted"      "interrupted"    "$(qwen_classify_exit_code 130)"
 _assert_eq "1 → error"              "error"          "$(qwen_classify_exit_code 1)"
 _assert_eq "137 → error"            "error"          "$(qwen_classify_exit_code 137)"

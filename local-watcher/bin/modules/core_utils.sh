@@ -19,7 +19,7 @@
 #       --output-format stream-json
 #   を `QWEN_CODE_UNATTENDED_RETRY=1`（429/529 リトライは CLI に委譲）で実行し、
 #   exit code を `qwen_classify_exit_code` で分類する:
-#     0=success / 53=max-turns / 55=max-tool-calls / 130=interrupted / *=error。
+#     0=success / 53=max-turns / 55=budget-exceeded / 130=interrupted / *=error。
 #   idd-claude 側の Claude API 529 検出（claude_log_detect_529）は、Qwen Code の
 #   unattended retry へ委譲したため本モジュールでは移植していない（意図的省略 /
 #   docs/porting/strategy.md §3・§4）。
@@ -249,7 +249,8 @@ cu_error() {
 # Qwen 適応の判断点:
 #   - Claude CLI は max-turns 到達を stream-json の result イベント `.subtype ==
 #     "error_max_turns"` で通知していたが、Qwen Code は exit code で通知する
-#     （53=--max-session-turns 到達 / 55=tool call 上限 / 130=中断）。従って一次分類は
+#     （53=--max-session-turns 到達 / 55=budget 上限（--max-tool-calls / --max-wall-time）
+#     到達 / 130=中断）。従って一次分類は
 #     exit code で行う（strategy.md §4「exit code 53/55 によるエラー分類」）。
 #   - 429/529 のレート制限リトライは `QWEN_CODE_UNATTENDED_RETRY=1` を環境にセットして
 #     CLI 側に委譲する。idd-claude の in-stream 529 検出 / warn 付与
@@ -260,7 +261,8 @@ cu_error() {
 # Qwen Code CLI の exit code を分類済みステータス文字列に写像する純粋関数。
 #   0   → success        （正常終了）
 #   53  → max-turns      （--max-session-turns 到達 / ターン上限）
-#   55  → max-tool-calls （tool call 上限到達）
+#   55  → budget-exceeded（budget 上限到達。Qwen Code 公式の FatalBudgetExceededError は
+#          --max-tool-calls / --max-wall-time 共用の exit code）
 #   130 → interrupted    （SIGINT / Ctrl-C 相当の中断）
 #   *   → error          （上記以外の異常終了）
 # 引数: $1 = exit code（integer 相当。空 / 非数値は `error` 扱い）
@@ -271,7 +273,7 @@ qwen_classify_exit_code() {
   case "$code" in
     0)   printf 'success' ;;
     53)  printf 'max-turns' ;;
-    55)  printf 'max-tool-calls' ;;
+    55)  printf 'budget-exceeded' ;;
     130) printf 'interrupted' ;;
     *)   printf 'error' ;;
   esac

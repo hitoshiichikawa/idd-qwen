@@ -34,7 +34,7 @@
 #      STAGE_MAX_TURNS=$PR_ITERATION_MAX_TURNS / STAGE_WALL_TIME=$PR_ITERATION_WALL_TIME）に
 #      置換。stream-json 出力は従来どおり tee で round ログ + soft-fail 検出の 2 系統に分岐する
 #      （LOG="" 上書きで wrapper 内 tee を無効化 / pr-design-reviewer.sh と同一イディオム）。
-#   2. 失敗時の一次分類は exit code（qwen_classify_exit_code: 53=max-turns / 55=max-tool-calls /
+#   2. 失敗時の一次分類は exit code（qwen_classify_exit_code: 53=max-turns / 55=budget-exceeded /
 #      130=interrupted）で行い、status を 1 行ログに残す。
 #   3. idd-claude #259 の Claude API 529 検出（claude_log_detect_529 + PR コメント）は
 #      **意図的省略**: 429/529 リトライは QWEN_CODE_UNATTENDED_RETRY=1 で CLI に委譲済み
@@ -477,7 +477,7 @@ pi_run_iteration() {
     qwen_rc="${_pi_pipestatus[0]:-0}"
 
     if [ "$qwen_rc" -ne 0 ]; then
-      # Qwen 適応: 一次分類は exit code（53=max-turns / 55=max-tool-calls / 130=interrupted /
+      # Qwen 適応: 一次分類は exit code（53=max-turns / 55=budget-exceeded / 130=interrupted /
       # *=error）。idd-claude #259 の Claude API 529 検出（claude_log_detect_529 + 一時混雑
       # コメント投稿）は移植しない（意図的省略）: 429/529 リトライは
       # QWEN_CODE_UNATTENDED_RETRY=1 で CLI に委譲済み（strategy.md §3・§4）。
