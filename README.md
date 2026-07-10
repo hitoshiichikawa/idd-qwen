@@ -31,7 +31,7 @@ Triage フェーズで人間判断が必要な論点を自動抽出し、Issue �
 - **設計 PR ゲート（cc-sdd 風）**: Architect 発動 Issue は、まず spec ディレクトリ（requirements / design / tasks のみ）だけの **設計 PR** を作成して人間レビューを通し、merge されてから初めて実装 PR が別途作られる。GitHub PR レビュー機能（line コメント / suggest-edit）で設計段階の修正が可能
 - **Kiro / cc-sdd 互換の記法**: 受入基準は **EARS** 形式（`When [event], the [system] shall ...`）、要件 ID は numeric 階層（`1`, `1.1`, `2.3`）、tasks.md は `_Requirements:_` / `_Boundary:_` / `_Depends:_` / `(P)` アノテーション付き。エージェントは `.qwen/rules/` のルールを参照して一貫した記法で生成する
 - **テスト規約による品質ガードレール**: Developer は AC 起点の Red → Green → Refactor を遵守。異常系・境界値の必須化、モック方針、カバレッジ観点を `QWEN.md` で全エージェントに強制し、「テストは通るが受入基準を検証していない」落とし穴を防ぐ
-- **決定的な exit code によるエラー分類**: Qwen Code はターン上限到達（exit code 53）/ ツールコール上限到達（exit code 55）/ 中断（exit code 130）を stream-json の後読みなしで直接判定できるため、watcher 側のエラー分類ロジックが単純かつ堅牢になっている
+- **決定的な exit code によるエラー分類**: Qwen Code はターン上限到達（exit code 53 = `FatalTurnLimitedError`）/ budget 上限到達（exit code 55 = `FatalBudgetExceededError`。`--max-tool-calls` と `--max-wall-time` いずれの超過も同一コード）/ 中断（exit code 130）を stream-json の後読みなしで直接判定できるため、watcher 側のエラー分類ロジックが単純かつ堅牢になっている
 - **ローカル watcher 方式**: 常時稼働可能な PC 上で cron / launchd から 2 分間隔起動。Alibaba Cloud Coding Plan または OpenAI 互換 API（DashScope / ModelScope / OpenRouter / ローカル vLLM 等）で認証する（詳細は後述「前提条件」節）
 
 ---
@@ -651,6 +651,18 @@ idd-claude の 2 段モデル階層（`claude-opus-4-8` = 高精度 / `claude-so
 Qwen 側の 2 段階層（`qwen3-coder-plus` = 高精度 / `qwen3-coder-flash` = 軽量）に写像されている。
 Debugger / Auto Rebase / Failed Recovery / PR Reviewer Adjudicator / Design Reviewer 等、
 他の全 `*_MODEL` env も同じ 2 段階層のいずれかを既定値として採用している（各機能の節を参照）。
+
+モデルのほか、Triage / Stage C（PjM）には以下の既定値があります（Qwen Code ネイティブ
+`--max-session-turns` / `--max-wall-time` に渡される。いずれも env で上書き可能。
+Developer 系の `DEV_MAX_TURNS` / `DEV_WALL_TIME`、Reviewer 系の `REVIEWER_MAX_TURNS` /
+`REVIEWER_WALL_TIME` は各機能の節を参照）:
+
+| env | 既定 | 用途 |
+|---|---|---|
+| `TRIAGE_MAX_TURNS` | `15` | Triage の `--max-session-turns` |
+| `TRIAGE_WALL_TIME` | `15m` | Triage の `--max-wall-time`（idd-qwen 新設。idd-claude は Triage に外側 timeout を持たなかった） |
+| `TRIAGE_TEMPLATE` | `$HOME/bin/triage-prompt.tmpl` | Triage プロンプトテンプレートの配置先（`install.sh --local` が自動配置するため通常変更不要） |
+| `PJM_WALL_TIME` | `10m` | Stage C（PjM / 実装 PR 作成）の `--max-wall-time`（idd-qwen 新設。機械的作業のみのため短めの既定） |
 
 #### macOS: launchd に登録
 
@@ -1496,6 +1508,7 @@ idd-qwen は基本フロー（Triage → 実装 → PR 作成）以外の機能�
 | **Tasks Count Gate**（Architect 完了直後の tasks.md 件数を harness で再評価し、8〜10 件で警告コメント / ≥11 件で `needs-decisions` + Developer 自動起動抑止） | `TC_ENABLED` | `true` | `=false` 厳密一致のみ無効。それ以外（空文字 / `0` / `False` / typo）はすべて有効 | 推奨: `TC_WARN_LOWER`（既定 `8`）、`TC_WARN_UPPER`（既定 `10`）、`TC_ESCALATE_LOWER`（既定 `11`）。非整数は warning ログ + 既定値にフォールバック | Tasks Count Gate (#147) | #147 |
 | **Per-Run Evidence Summary**（1 サイクルの stage/gate 実行実態を `run-summary:` 1 行で機械可読出力） | `RUN_SUMMARY_ENABLED` | `true` | lowercase の `false` / `0` / `no` / `off` のいずれかで無効。それ以外（空文字 / `False` / `OFF` / typo）はすべて有効（#112 系 8 種の「`=false` 厳密一致のみ無効」とは正規化規則が異なる点に注意） | — | Issue #239（専用詳細セクションなし。grep 例・enum 表は本節の上記参照） | #239 |
 | **Token Usage Report**（stage 別トークン使用量を `token-usage:` 行で Issue ログへ、Issue 合計を cron.log へ機械可読出力） | `TOKEN_REPORT_ENABLED` | `true` | lowercase の `false` / `0` / `no` / `off` のいずれかで無効。それ以外はすべて有効（`RUN_SUMMARY_ENABLED` と同一規則） | — | `token-usage:` 行（Token Usage Report, #325） | #325 |
+| **Triage `--json-schema` 経路**（Triage の判定 JSON 出力を Qwen Code の `--json-schema`（構造化出力）で強制し、schema 逸脱出力を CLI 層で排除。schema 経路の実行失敗 / JSON 取得失敗時（quota 検出 rc=99 を除く）は schema なしの plain 経路で 1 回だけ自動フォールバックするため、`--json-schema` 未対応の古い qwen CLI でも動作する） | `TRIAGE_JSON_SCHEMA_ENABLED` | `true` | 未設定 または `=true` 厳密一致で有効。**それ以外（`false` / `0` / `True` / typo）はすべて無効**（plain 経路に固定。#112 系 8 種の「`=false` 厳密一致のみ無効」より無効化条件が緩い点に注意） | 任意: `TRIAGE_JSON_SCHEMA_FILE`（JSON Schema ファイルパス。存在するファイルを指定したときのみ組み込み schema を差し替え。未設定 / 不存在パスは組み込み schema を使用） | —（watcher-config.sh 未定義。`slot-worker.sh` の Triage 経路が参照するインライン knob） | #42 |
 
 ### opt-in（既定 OFF、明示的に有効化が必要）
 
@@ -1505,6 +1518,7 @@ idd-qwen は基本フロー（Triage → 実装 → PR 作成）以外の機能�
 |---|---|---|---|---|---|---|
 | **Phase B: Promote Pipeline Processor**（`BASE_BRANCH` merge 後の ST 結果連動 + fast-forward 昇格 + revert） | `PROMOTE_PIPELINE_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / `on` / `True` / `1` / typo）はすべて OFF | **必須**: `ST_CHECK_RUN_NAME`（ST check-run 名。未設定だと ST 連動停止 + WARN で**サイレント skip**）。推奨: `PROMOTION_TARGET_BRANCH`（既定 `main`。`BASE_BRANCH` と等しいと no-op）、`PROMOTE_MODE`（`on-demand` / `continuous` / `batched`、既定 `on-demand`） | [Promote Pipeline Processor (Phase B)](#promote-pipeline-processor-phase-b) | #15 |
 | **Phase C: Issue 入口並列化**（複数 auto-dev Issue を slot 単位で並列処理） | `PARALLEL_SLOTS` | `1`（直列） | 整数。`1` で直列（本機能導入前と同一挙動）、`>=2` で並列。`0` / 負数 / 非数値 / 空文字 / 先頭ゼロは ERROR ログ + `exit 1`（サイクル中断） | 推奨: `SLOT_INIT_HOOK`（言語ランタイム / 依存ツール準備が必要な repo のみ。絶対パス指定）、`WORKTREE_BASE_DIR`（既定 `$HOME/.qwen-issue-watcher/worktrees`） | 並列実行 (Phase C, #16) | #16 |
+| **Worktree Docker Cleanup**（並列 slot の worktree 内に docker bind-mount が生成した **root 所有の生成物**（`node_modules/` / `.next/` 等）が残ると `git clean -fdx` が EACCES で失敗し、無関係な次 Issue に偽陽性の `qwen-failed` が付く。本 opt-in はその場合に一時 docker コンテナ（`--rm --network=none` / `.git` は削除対象から除外）で root 所有物を削除する escalation を有効化する。docker 未検出 / cleanup 失敗時は `git worktree remove --force` → 再作成 fallback（fallback 自体は本 gate と無関係に常時有効）。通常ケース（root 所有物なし）では docker を起動しない） | `WORKTREE_DOCKER_CLEANUP_ENABLED` | `false` | `=true`（lowercase）厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `1` / typo）はすべて OFF | 任意: `WORKTREE_DOCKER_CLEANUP_IMAGE`（既定 `busybox`。airgap 環境 / 社内 registry のイメージへ差し替え可） | 並列実行 (Phase C) 内「Docker bind-mount 生成物と worktree クリーンアップ」 | #16 |
 | **Phase D: Auto Rebase Processor**（`needs-rebase` + approved PR を Qwen で rebase し、allowlist 内なら approve 維持・allowlist 外なら approve 剥がし） | `AUTO_REBASE_MODE` | `off` | `=qwen` 厳密一致のみ有効。それ以外（未設定 / `off` / `on` / `true` / 大文字小文字違い / typo）はすべて OFF に正規化 | 推奨: `MECHANICAL_PATHS`（mechanical 扱いする path allowlist。カンマ区切り bash glob。**空のままだと全件 semantic 扱い**で approve が dismiss される） | [Auto Rebase Processor (Phase D)](#auto-rebase-processor-phase-d) | #17 |
 | **Phase D-12: Qwen Semantic Resolution**（Phase D の semantic 経路 (`MECHANICAL_PATHS` allowlist 外の差分を含む rebase) に限り、Qwen による conflict 解消結果を PR head に追加 commit として push したうえで既存の `codex-review` / `qwen-review`（PR Reviewer Processor / PR Reviewer Commit Status Publishing）を **再発火** させて二重ゲートを通った場合のみ auto-merge が可能となるよう拡張。**Qwen の解決結果を無検証で merge することは絶対に行わない**：Qwen 解決後も approve は dismissal され続け、再レビュー approve + 既存 approve 復帰を経て初めて auto-merge に到達する。状態ファイル `$HOME/.qwen-issue-watcher/auto-rebase-semantic/<repo-slug>/pr-<N>.json` で attempt budget + 直前試行 head SHA を atomic write 永続化。**`AUTO_REBASE_SEMANTIC=qwen` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は本機能導入前と完全に等価で旧 semantic 経路（人間レビュー待ち）にフォールバック。通算試行上限（既定 3）到達時は `needs-decisions` で人間判断にエスカレーション（`qwen-failed` は付けない）） | `AUTO_REBASE_SEMANTIC` | `off` | `=qwen` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `Qwen` / `QWEN` / `on` / `true` / 大文字小文字違い / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ起動 | **前提**: `FULL_AUTO_ENABLED=true`（#348 kill switch との AND 評価）。**前提**: `AUTO_REBASE_MODE=qwen`（Phase D 本体の有効化）+ `PR_REVIEWER_ENABLED=true`（再レビュー再発火）+ `PR_REVIEWER_STATUS_CHECK_ENABLED=true` 推奨（auto-merge ゲート連動）。推奨: `AUTO_REBASE_SEMANTIC_MAX_ATTEMPTS`（既定 `3` / 通算試行上限）、`AUTO_REBASE_SEMANTIC_STATE_DIR`（既定 `$HOME/.qwen-issue-watcher/auto-rebase-semantic/<repo-slug>` / 通常変更不要） | [Phase D-12: Qwen semantic resolution (#366)](#phase-d-12-qwen-semantic-resolution-366) | #366 |
 | **Phase E: Path Overlap Checker**（Triage で推定した編集見込み path を in-flight Issue 集合と突合し、重複時は `awaiting-slot` で dispatch を見送り） | `PATH_OVERLAP_CHECK` | `off` | `=true` 厳密一致のみ有効。それ以外（未設定 / `off` / `on` / `1` / `True` / 大文字小文字違い / typo）はすべて OFF に正規化 | 連動: `MECHANICAL_PATHS`（Phase D と共有。Phase E では top-level path 突合の補助知識として参照） | [Path Overlap Checker (Phase E)](#path-overlap-checker-phase-e) | #18 |
@@ -1526,7 +1540,7 @@ idd-qwen は基本フロー（Triage → 実装 → PR 作成）以外の機能�
 | **Scaffolding Health Gate の停止挙動**（`.qwen/agents` `.qwen/rules` 足場欠落検出時に agent stage を止めるか否か。検査・WARN・可視シグナルは常時稼働で、**停止のみ**が opt-in） | `SCAFFOLDING_HEALTH_HALT` | `off`（= 可視化のみ・進行継続） | `=on` 厳密一致のときのみ HALT（claim 系ラベル除去で人間判断待ちへ遷移）。それ以外（未設定 / `off` / `true` / `On` / typo）はすべて既定の可視化のみとして解釈（安全側に倒す） | — | Scaffolding Health Gate / doctor (#238) | #238 |
 | **Dependency Auto-Unblock Sweep**（Dependency Resolver Gate #146 が付与した `blocked` ラベルを依存全解決時に自動除去する。`_dispatcher_run` の候補クエリより前段で 1 度起動し、(1) 全依存 resolved → `blocked` 除去 + 自動解除コメント、(2) 1 件以上 unresolved → 何もしない、(3) 依存マーカー消失 → 通知コメント 1 件のみ投稿（ラベル維持）の 3 分岐。gate ON 時は #146 付与時のエスカレーションコメント文面も「依存解消後に自動で外れます」相当に分岐する。**同 gate 配下で Dependency Cycle Detection #368 が同居起動**し、依存グラフの閉路（自己ループ + 任意長 N の閉路）を検出した場合に閉路メンバー Issue へ `needs-decisions` + 説明コメントを冪等付与する。閉路メンバーは本スイープの blocked 解除対象から除外され、人間判断にエスカレートされる） | `DEP_AUTO_UNBLOCK_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / `True` / `1` / `on` / `False` / typo）はすべて OFF に正規化（gh API 呼び出しゼロで return） | — | [Dependency Auto-Unblock Sweep (#346)](#dependency-auto-unblock-sweep-346) | #146, #346, #368 |
 | **Auto-Merge Processor**（実装 PR (head が `^qwen/issue-.*-impl` パターン、`ready-for-review` ラベル、draft でない、`mergeable=MERGEABLE`) に対し `gh pr merge --auto --squash --delete-branch` で **GitHub ネイティブの auto-merge** を有効化。必須 status checks (CI + `codex-review` + `qwen-review`) が全 green に到達した時点で GitHub 側が squash merge + branch 削除を実行する。watcher 自体は polling せず enable 呼び出しのみ。**`AUTO_MERGE_ENABLED=true` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価。`mergeable=CONFLICTING` PR は既存 merge-queue / auto-rebase 経路に委譲し本 processor は触らない / `qwen-failed` / `needs-decisions` / 既に auto-merge enabled 済み PR も skip（冪等）。enable 失敗は WARN log を残しパイプライン継続（silent fail 禁止）） | `AUTO_MERGE_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ enable | **前提**: `FULL_AUTO_ENABLED=true`（#348 kill switch との AND 評価）。**運用設定**: GitHub の repo 設定 → General → Pull Requests で **Allow auto-merge** を有効化、Branches → Branch protection rules で `codex-review` / `qwen-review` + CI を **Required status checks** に追加（PR Reviewer Commit Status Publishing で publish 済み）。`PR_REVIEWER_STATUS_CHECK_ENABLED=true` で codex-review / qwen-review が publish される。推奨: `AUTO_MERGE_MAX_PRS`（既定 `10`）、`AUTO_MERGE_HEAD_PATTERN`（既定 `^qwen/issue-.*-impl`） | [Auto-Merge Processor (#352)](#auto-merge-processor-352) | #352 |
-| **Design Auto-Merge Processor**（設計 PR (head が `^qwen/issue-.*-design` パターン、draft でない、`mergeable=MERGEABLE`) に対し `gh pr merge --auto --squash --delete-branch` で **GitHub ネイティブの auto-merge** を有効化。必須 status checks (CI + `codex-review` + `qwen-review`) が全 green に到達した時点で GitHub 側が squash merge + branch 削除を実行する。watcher 自体は polling せず enable 呼び出しのみ。**`AUTO_MERGE_DESIGN_ENABLED=true` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価。`mergeable=CONFLICTING` PR は既存 merge-queue / auto-rebase 経路に委譲し本 processor は触らない / `qwen-failed` / `needs-decisions` / `needs-iteration` / 既に auto-merge enabled 済み PR も skip（冪等）。impl PR (`^qwen/issue-.*-impl`) は head pattern により排他され本 processor は触らない。enable 失敗は WARN log を残しパイプライン継続（silent fail 禁止）。merge 後の `awaiting-design-review` ラベル除去は既存 Design Review Release Processor (#40) が引き続き担当） | `AUTO_MERGE_DESIGN_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ enable | **前提**: `FULL_AUTO_ENABLED=true`（[#348 kill switch](#full-auto-kill-switch) との AND 評価）。**運用設定**: GitHub の repo 設定 → General → Pull Requests で **Allow auto-merge** を有効化、Branches → Branch protection rules で `codex-review` / `qwen-review` + CI を **Required status checks** に追加（PR Reviewer Commit Status Publishing で publish 済み）。`PR_REVIEWER_STATUS_CHECK_ENABLED=true` で codex-review / qwen-review が publish される（head pattern に関わらず設計 PR にも適用される）。推奨: `AUTO_MERGE_DESIGN_MAX_PRS`（既定 `10`）、`AUTO_MERGE_DESIGN_HEAD_PATTERN`（既定 `^qwen/issue-.*-design`） | [Design Auto-Merge Processor (#354)](#design-auto-merge-processor-354) | #354 |
+| **Design Auto-Merge Processor**（設計 PR (head が `^qwen/issue-.*-design` パターン、draft でない、`mergeable=MERGEABLE`) に対し `gh pr merge --auto --squash --delete-branch` で **GitHub ネイティブの auto-merge** を有効化。必須 status checks (CI + `codex-review` + `qwen-review`) が全 green に到達した時点で GitHub 側が squash merge + branch 削除を実行する。watcher 自体は polling せず enable 呼び出しのみ。**`AUTO_MERGE_DESIGN_ENABLED=true` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価。`mergeable=CONFLICTING` PR は既存 merge-queue / auto-rebase 経路に委譲し本 processor は触らない / `qwen-failed` / `needs-decisions` / `needs-iteration` / 既に auto-merge enabled 済み PR も skip（冪等）。impl PR (`^qwen/issue-.*-impl`) は head pattern により排他され本 processor は触らない。enable 失敗は WARN log を残しパイプライン継続（silent fail 禁止）。merge 後の `awaiting-design-review` ラベル除去は既存 Design Review Release Processor (#40) が引き続き担当） | `AUTO_MERGE_DESIGN_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ enable | **前提**: `FULL_AUTO_ENABLED=true`（[#348 kill switch](#full-auto-kill-switch) との AND 評価）。**運用設定**: GitHub の repo 設定 → General → Pull Requests で **Allow auto-merge** を有効化、Branches → Branch protection rules で `codex-review` / `qwen-review` + CI を **Required status checks** に追加（PR Reviewer Commit Status Publishing で publish 済み）。`PR_REVIEWER_STATUS_CHECK_ENABLED=true` で codex-review / qwen-review が publish される（head pattern に関わらず設計 PR にも適用される）。推奨: `AUTO_MERGE_DESIGN_MAX_PRS`（既定 `10`）、`AUTO_MERGE_DESIGN_HEAD_PATTERN`（既定 `^qwen/issue-.*-design`）、`AUTO_MERGE_DESIGN_GIT_TIMEOUT`（既定 `60` 秒 / gh 呼び出しごとの timeout。#352 の `AUTO_MERGE_GIT_TIMEOUT` とは独立） | [Design Auto-Merge Processor (#354)](#design-auto-merge-processor-354) | #354 |
 | **Auto-Merge Disarm Processor**（arm 済み（`autoMergeRequest != null`）の open PR が、その後 `qwen-failed` / `needs-decisions` といった terminal ラベルへ遷移した場合に、`gh pr merge --disable-auto` で native auto-merge を取り消す。gate は arm 源（`AUTO_MERGE_ENABLED` / `AUTO_MERGE_DESIGN_ENABLED`）に相乗りするため新規 gate env を追加しない） | （gate 専用 env なし。arm 源に相乗り） | — | `FULL_AUTO_ENABLED=true` AND (`AUTO_MERGE_ENABLED=true` OR `AUTO_MERGE_DESIGN_ENABLED=true`) のときのみ動作 | 推奨: `AUTO_MERGE_DISARM_MAX_PRS`（既定 `10`）。timeout は既存 `AUTO_MERGE_GIT_TIMEOUT`（既定 `60`）を流用 | [Auto-Merge Disarm Processor (#434)](#auto-merge-disarm-processor-434) | #434 |
 | **Slack 通知 emitter**（自動 merge armed / 自動 merge merged 完了 / failed-recovery 終端 / needs-decisions 自動続行 / promote 完了 / impl 着手（qwen-pickup）といった人間が能動的に把握すべき重要イベントを Slack Incoming Webhook 経由で push 通知する補助的な観測チャネル。通常運用は `run-summary` + watcher ログで完結し、本機能は「Slack を見ていれば異常終端・自動マージ完了・実装着手に気付ける」程度の補助的可視化を担う。完全な opt-in（gate OFF 時は本機能導入前と完全に等価で gh / git API 呼び出しゼロ・curl 呼び出しゼロ・ラベル遷移ゼロ）。webhook URL は env 経由のみで受け取り、コードベース・ログ・テストフィクスチャに実値を残さない。通知失敗（HTTP 4xx/5xx / curl 非ゼロ exit / payload 整形失敗）はパイプライン本体に伝播せず WARN ログ 1 行のみ残す（fail-open）。payload には event 種別識別子・repo 識別子・Issue/PR 番号・GitHub URL・result status・detail（secret scrub 済）を含み、Slack Block Kit `section` ブロック + フォールバック `text` フィールドで構成される。secret scrub は GitHub token prefix（`ghp_` 等）/ Slack webhook URL / 32 桁以上連続英数字を `[REDACTED]` に置換する best-effort 防御。**通知対象イベント**: auto-merge armed（実装 PR / `result=armed`）/ auto-merge-design armed（設計 PR / `result=armed`）/ **auto-merge-merged**（実装 PR の実 merge 完了 / `SLACK_NOTIFY_MERGED_ENABLED=true` でのみ発火）/ **auto-merge-design-merged**（設計 PR の実 merge 完了 / 同上）/ failed-recovery 終端 3 種（recovered / max-attempts / no-progress）/ needs-decisions auto-continue 成功 / promote 完了 / qwen-pickup（impl 着手時のラベル付け替え成功）） | `SLACK_NOTIFY_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo / 前後空白付き）はすべて OFF に正規化（外部副作用ゼロで早期 return） | **必須**: `SLACK_WEBHOOK_URL`（Slack Incoming Webhook URL。secret 値。リポジトリにコミットしない。`SLACK_NOTIFY_ENABLED=true` かつ本 env が未設定 / 空のときは warn 1 行 + no-op で起動可）。推奨: `SLACK_NOTIFY_TIMEOUT`（秒。curl `--max-time` に渡す HTTP POST タイムアウト上限。既定 `5`。非数値 / 負数 / 空は既定 5 に正規化）。追加: `SLACK_NOTIFY_MERGED_ENABLED`（`=true` 厳密一致で auto-merge-merged / auto-merge-design-merged 通知を有効化。既定 `false` で未設定環境は本機能導入前と等価）、`AUTO_MERGE_MERGED_STATE_DIR`（pending state 配置先。既定 `$HOME/.qwen-issue-watcher/auto-merge-pending/<repo-slug>` / 通常変更不要）、`AUTO_MERGE_MERGED_MAX_CHECKS`（1 サイクルあたりの `gh pr view` 呼び出し上限。既定 `50`）、`AUTO_MERGE_MERGED_GH_TIMEOUT`（1 件あたりの gh タイムアウト秒。既定 `60`） | — | #370, #388, #390 |
 | **Full-Auto Kill Switch**（full-auto 系 processor の単一 kill switch。**AND セマンティクス**で個別 gate と並列に作用し、`FULL_AUTO_ENABLED=true` かつ個別 gate=true の場合のみ full-auto 系 processor が発火する二重 opt-in。不具合発生時に env 1 つで全 full-auto 挙動を即時 no-op に倒すための運用 knob。**現在の配線対象**は Dependency Auto-Unblock Sweep (#346) + Auto-Merge (#352) + Design Auto-Merge (#354) + Auto-Merge Disarm (#434) + PR Reviewer Commit Status (#349) + Failed Recovery (#359) + needs-decisions Auto-Continue (#362) + Auto Rebase Semantic Resolution (#366) の 8 系統。既存 opt-in 機能（merge-queue / auto-rebase / promote-pipeline / pr-iteration / pr-reviewer / security-review / design-review-release / stage-checkpoint / stage-a-verify / quota-aware / debugger / hooks）は **本フラグ配下に入れず** 個別 gate で独立制御を維持） | `FULL_AUTO_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / `True` / `TRUE` / `1` / `on` / `False` / 空文字 / 前後空白付き / typo）はすべて OFF に正規化（外部副作用ゼロで早期 return + suppression ログ 1 行）。本機能導入前と完全に等価 | — | (本表の各 full-auto processor 行を参照) | #348 |
@@ -2886,7 +2900,10 @@ watcher は対象 PR の既存コメント群を `gh api .../issues/<n>/comments
 | `PR_REVIEWER_STDERR_ARTIFACT_MAX_BYTES` | `1048576` | artifact 保存上限（バイト）。これを超える stderr は末尾優先で truncate して保存する。不正値は既定 1MB に正規化 |
 
 qwen 実行が非ゼロで終了した場合、`qwen_classify_exit_code`（`53`=max-turns / `55`=max-tool-calls /
-`130`=interrupted / それ以外=error）で分類してログに記録します。いずれの分類も `exec-failed`
+`130`=interrupted / それ以外=error）で分類してログに記録します。なお Qwen Code 公式仕様では
+exit 55 は budget 超過（`FatalBudgetExceededError`）の共用コードで、`--max-tool-calls` だけで
+なく `--max-wall-time` 超過でも返るため、ログの `max-tool-calls` 分類は実際にはウォールタイム
+超過を指している場合があります。いずれの分類も `exec-failed`
 として扱われ、下記のリトライ抑止・`PR_REVIEWER_ADJUDICATOR_FALLBACK_ON_FAIL` の対象になります。
 
 ### exec-failed リトライ抑止 (#403)
@@ -3046,6 +3063,7 @@ publish の直後）に adjudicator hook が挟まり、以下を確定します
 | `PR_REVIEWER_ADJUDICATOR_MODEL` | `qwen3-coder-flash` | adjudicator 呼び出しモデル（idd-claude 既定 `claude-sonnet-4-6` の軽量枠を踏襲） | 空文字なら既定にフォールバック |
 | `PR_REVIEWER_ADJUDICATOR_EXEC_TIMEOUT` | `300` | qwen 実行 timeout（秒） | 非数値 / `<=0` は既定 300 に正規化 |
 | `PR_REVIEWER_ADJUDICATOR_WALL_TIME` | `5m` | qwen 実行の `--max-wall-time`（idd-qwen 新設。上記 EXEC_TIMEOUT と同じ実効時間を Qwen Code ネイティブフラグで表現） | — |
+| `PR_REVIEWER_ADJUDICATOR_MAX_TURNS` | `30` | qwen 実行の `--max-session-turns`（単発判定のため控えめな turn 予算。watcher-config.sh には定義されず、モジュール内の `${VAR:-30}` フォールバックで参照） | 未設定なら既定 30 |
 | `PR_REVIEWER_ADJUDICATOR_PROMPT` | （空） | adjudicator プロンプト本文 override | 空なら内蔵 default（`$HOME/bin/adjudicator-prompt.tmpl`）を使用 |
 | `PR_REVIEWER_ADJUDICATOR_FALLBACK_ON_FAIL` | `passthrough` | qwen 失敗時 fallback verdict | `legitimate` / `passthrough` の 2 値、それ以外は `passthrough` に正規化 |
 | `PR_REVIEWER_ADJUDICATOR_MAX_FINDINGS` | `50` | 1 PR あたり処理する指摘数上限（コスト抑制） | 非数値 / `<=0` は既定 50 に正規化 |
@@ -3341,8 +3359,8 @@ gate ON 時、watcher cron tick の dispatcher で `process_qwen_review_status_c
    永久 BLOCKED を回避）。この保守的 approve は **spec 本文取得が成功している場合に限定**され、
    spec 本文取得不能は前項の fail-closed が適用されます。スタイル違反 / 命名 / typo / 表記揺れを
    理由とした `reject` は禁止されます。qwen 実行が非ゼロ終了した場合は
-   `qwen_classify_exit_code`（53=max-turns / 55=max-tool-calls / 130=interrupted / それ以外=
-   error）で分類してログに記録しますが、単発判定で拡張リトライを持たないため、いずれの
+   `qwen_classify_exit_code`（53=max-turns / 55=max-tool-calls（budget 超過。`--max-wall-time`
+   超過も同一コード）/ 130=interrupted / それ以外=error）で分類してログに記録しますが、単発判定で拡張リトライを持たないため、いずれの
    非ゼロ終了も `qwen-review = pending` 据え置きに集約されます（次サイクルで再試行）。
 6. **`qwen-review` status publish**:
    - `verdict=approve` → `qwen-review = success`
@@ -3364,6 +3382,7 @@ gate ON 時、watcher cron tick の dispatcher で `process_qwen_review_status_c
 | `DESIGN_REVIEWER_MODEL` | `qwen3-coder-flash` | 設計 Reviewer 呼び出しモデル（idd-claude 既定 `claude-sonnet-4-6` の軽量枠を踏襲） | 空文字なら既定にフォールバック |
 | `DESIGN_REVIEWER_EXEC_TIMEOUT` | `300` | qwen 実行 timeout（秒。後方互換で残置。実効的な壁時間制御は下記 `WALL_TIME` が担う） | 非数値 / `<=0` は既定 300 に正規化 |
 | `DESIGN_REVIEWER_WALL_TIME` | `5m` | qwen 実行の `--max-wall-time`（idd-qwen 新設。idd-claude は外側 `timeout` コマンドのみで壁時間を制御していたが、Qwen Code のネイティブフラグに置換） | — |
+| `DESIGN_REVIEWER_MAX_TURNS` | `30` | qwen 実行の `--max-session-turns`（単発判定のため控えめな turn 予算。watcher-config.sh には定義されず、モジュール内の `${VAR:-30}` フォールバックで参照） | 未設定なら既定 30 |
 | `DESIGN_REVIEWER_PROMPT` | （空） | 設計 Reviewer プロンプト本文 override | 空なら内蔵 default（`$HOME/bin/design-review-prompt.tmpl`）を使用 |
 | `DESIGN_REVIEWER_HEAD_PATTERN` | `^qwen/issue-[0-9]+-design-` | 候補 head 判定 ERE | `PR_ITERATION_DESIGN_HEAD_PATTERN` と既定値を共有（独立 env） |
 | `DESIGN_REVIEWER_MAX_PRS` | `5` | 1 サイクルあたり処理する設計 PR 数上限 | 非数値 / `<=0` は既定 5 に正規化 |
@@ -4317,7 +4336,8 @@ sha1sum で hash 化したもの）が **完全一致**し、PR 経路では `he
 **必ず「通常失敗」**（即時失敗ではない）として扱います:
 
 - quota 検出時（`qwen rc=99`）
-- exit code が `53`（`--max-session-turns` 到達 / ターン上限）または `55`（ツールコール上限）の
+- exit code が `53`（`--max-session-turns` 到達 / ターン上限）または `55`（budget 超過 /
+  `--max-tool-calls` または `--max-wall-time` 到達）の
   場合。これらは「実質作業を行った上でリソース上限に達した」決定的シグナルであり、
   `FAILED_RECOVERY_MAX_TURNS` を緩和しての再試行を推奨する運用ヒントが結果コメントに付記されます
 
@@ -5006,6 +5026,31 @@ grep '#42' $HOME/.qwen-issue-watcher/logs/<owner>-<repo>/*.log
 | `1`（既定） | 直列。本機能導入前と完全同一の挙動。**段階導入時はまずこのまま** |
 | `2` | 初期推奨。auto-dev Issue が同時に 2 件来ても 2 件目を待たせない |
 | `3`〜 | 大量の auto-dev Issue を捌きたい場合のみ。API 利用枠の消費ペースに注意 |
+
+### Docker bind-mount 生成物と worktree クリーンアップ（`WORKTREE_DOCKER_CLEANUP_ENABLED`）
+
+Issue 投入のたびに slot worktree は `git reset --hard origin/<BASE_BRANCH>` + `git clean -fdx`
+で初期化されますが、対象 repo のビルド / テストが **docker の bind-mount** を使う場合、
+コンテナが root 権限で生成したファイル（`frontend/node_modules/` / `.next/` 等）が worktree に
+残り、`git clean -fdx` が **EACCES で失敗**することがあります。この失敗は当該 slot の次の
+Issue に持ち越され、**無関係な Issue へ偽陽性の `qwen-failed` が付く**原因になります。
+
+対策として 2 段の復旧経路があります:
+
+1. **docker 経路（opt-in）**: `WORKTREE_DOCKER_CLEANUP_ENABLED=true`（lowercase 厳密一致）で、
+   permission-denied 検出時に一時 docker コンテナ（`--rm --network=none`、既定イメージ
+   `busybox` / `WORKTREE_DOCKER_CLEANUP_IMAGE` で差し替え可）を root で起動し、worktree 直下の
+   `.git` 以外のエントリをすべて削除してから reset + clean を再試行する
+2. **worktree 再作成 fallback（常時有効）**: docker 経路が無効 / docker 未検出 / cleanup 失敗の
+   場合は `git worktree remove --force` → `git worktree add --detach` で worktree 自体を作り直す
+
+いずれの経路も `worktree-reset:` プレフィックスで SLOT_LOG に観測ログを残します。通常ケース
+（root 所有物なし）では追加処理は一切起動せず、本機能導入前と同一挙動です。
+
+| env var | 既定値 | 用途 |
+|---|---|---|
+| `WORKTREE_DOCKER_CLEANUP_ENABLED` | `false` | docker 経路の opt-in gate。`=true`（lowercase）厳密一致のみ有効 |
+| `WORKTREE_DOCKER_CLEANUP_IMAGE` | `busybox` | cleanup コンテナのイメージ。airgap 環境 / 社内 registry 向けに差し替え可（docker pull が発生し得る） |
 
 ---
 
@@ -7286,6 +7331,10 @@ cron / launchd は対話シェルのプロファイルを読み込まないた�
 `PATH` に追加しているため、標準的なインストール先であれば追加設定は不要。
 それ以外の場所に `qwen` / `gh` がある場合は、launchd なら plist の `EnvironmentVariables`、
 cron なら `crontab -e` の先頭で `PATH=...` を明示する。
+
+watcher が起動するバイナリ名自体は `QWEN_BIN` env（既定 `qwen`）で差し替え可能
+（`core_utils.sh` の `qwen_run_stage` が参照）。カスタムラッパースクリプト経由で qwen を
+起動したい場合や、テストで fake バイナリに差し替える場合に使う。
 
 ### 認証エラー（API キー / 認証設定関連）
 
