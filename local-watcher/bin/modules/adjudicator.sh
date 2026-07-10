@@ -466,7 +466,7 @@ adj_classify_findings() {
   fi
 
   if [ "$exec_rc" -ne 0 ]; then
-    # Qwen 適応: exit code を分類して観測ログに残す（53=max-turns / 55=max-tool-calls 等）。
+    # Qwen 適応: exit code を分類して観測ログに残す（53=max-turns / 55=budget-exceeded 等）。
     local status
     status="$(qwen_classify_exit_code "$exec_rc")"
     local err_excerpt

@@ -10,7 +10,7 @@
 #      バイナリ差し替え可（テスト時 PATH shadow）。
 #   2. exit code 分類統合（Issue #53）: fr_classify_immediate_failure に
 #      `qwen_classify_exit_code`（core_utils.sh）由来の 53/55 判定を **追加シグナル**として
-#      前段統合。53=ターン上限 / 55=ツールコール上限は「実質作業後のリソース上限」= 即時失敗
+#      前段統合。53=ターン上限 / 55=budget 上限（tool call / wall-time）は「実質作業後のリソース上限」= 即時失敗
 #      と排他 → 常に通常失敗（リトライ推奨）。既存ヒューリスティック（tool_use 観測 /
 #      経過時間）は温存し、決定的コードを持たない rc / 過去ログは従来経路で判定する。
 #   3. quota 99 構造温存: qa_detect_rate_limit（quota-aware.sh / M6-2 未移植）は declare -F
@@ -298,7 +298,7 @@ fr_resolve_dedicated_log_path() {
 # 判定ロジック（Req 1.2 / 1.8）:
 #   - quota 検出（exit 99 sentinel）は本判定経路を適用しない → 1 (通常扱い)
 #   - qwen_rc == 0（success） → 1 (通常扱い)
-#   - Qwen 適応（Issue #53）: qwen_rc が 53（ターン上限）/ 55（ツールコール上限）→ 1 (通常扱い)
+#   - Qwen 適応（Issue #53）: qwen_rc が 53（ターン上限）/ 55（budget 上限）→ 1 (通常扱い)
 #   - tool_use_observed == 1（実質作業に着手） → 1 (通常扱い)
 #   - elapsed_seconds >= threshold（一定時間経過） → 1 (通常扱い)
 #   - 上記いずれにも該当しない（rc != 0 かつ quota 以外 かつ 53/55 以外 かつ tool_use 無し
@@ -306,7 +306,8 @@ fr_resolve_dedicated_log_path() {
 #
 # Qwen 適応（Issue #53 / 失敗分類の堅牢化）:
 #   Qwen Code は「実質作業を行った上でリソース上限に達した」ことを決定的な exit code
-#   （53=--max-session-turns 到達 / 55=tool call 上限到達）で通知する。これらは
+#   （53=--max-session-turns 到達 / 55=budget 上限（--max-tool-calls / --max-wall-time）
+#   到達）で通知する。これらは
 #   「実質作業前の起動失敗（= 即時失敗）」とは意味的に排他であり、必ず通常失敗
 #   （attempt budget に加算・次サイクルでリトライ推奨）として扱う。exit code 由来の分類
 #   （core_utils.sh の qwen_classify_exit_code）を、既存のヒューリスティック
@@ -329,7 +330,7 @@ fr_classify_immediate_failure() {
     return 1
   fi
   # Qwen 適応（Issue #53）: exit code 53/55 を決定的な分類シグナルとして前段に統合する。
-  # 53=ターン上限 / 55=ツールコール上限 に達した session は実質作業を行っているため、
+  # 53=ターン上限 / 55=budget 上限 に達した session は実質作業を行っているため、
   # 即時失敗ではなく通常失敗（リトライ推奨）として扱う。qwen_classify_exit_code は
   # core_utils.sh（REQUIRED module）にあるが、単体テスト等の未 source 文脈でも安全に
   # 素通しできるよう declare -F guard を付ける（不在時は従来ヒューリスティックのみが働く）。
@@ -337,7 +338,7 @@ fr_classify_immediate_failure() {
     local _exit_status
     _exit_status="$(qwen_classify_exit_code "$qwen_rc" 2>/dev/null || printf 'error')"
     case "$_exit_status" in
-      max-turns|max-tool-calls) return 1 ;;
+      max-turns|budget-exceeded) return 1 ;;
     esac
   fi
   # tool_use を観測した場合は実質作業に着手しているため通算 attempt に加算（Req 1.7）
@@ -610,7 +611,7 @@ fr_invoke_qwen() {
   fi
 
   # Qwen 適応（Issue #53）: exit code 由来の分類を観測ログに残す（53=max-turns /
-  # 55=max-tool-calls / 130=interrupted / その他=error）。運用者が失敗種別を grep で
+  # 55=budget-exceeded / 130=interrupted / その他=error）。運用者が失敗種別を grep で
   # 判別でき、リトライ可否判定の根拠が追跡可能になる（NFR 4.1）。
   local exit_status="error"
   if declare -F qwen_classify_exit_code >/dev/null 2>&1; then

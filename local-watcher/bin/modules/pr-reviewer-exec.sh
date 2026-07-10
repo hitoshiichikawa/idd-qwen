@@ -978,7 +978,7 @@ pr_run_review_for_pr() {
     # Req 1.1: 連続失敗カウンタを +1 して永続化（戻り値の streak を取得）
     local _ef_streak
     _ef_streak=$(pr_increment_exec_fail_streak "$pr_number" "$sha" "$tool" 2>/dev/null || echo "0")
-    # Qwen 適応: qwen 経路では exit code を分類してログに残す（53=max-turns / 55=max-tool-calls 等）。
+    # Qwen 適応: qwen 経路では exit code を分類してログに残す（53=max-turns / 55=budget-exceeded 等）。
     local _exec_status
     _exec_status="$(qwen_classify_exit_code "$exec_rc")"
     # Req 3.3 / NFR 3.2: WARN ログに PR / sha / tool / exit / streak / artifact を 1 行で含める

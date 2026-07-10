@@ -506,7 +506,7 @@ pdr_invoke_reviewer() {
 
   if [ "$exec_rc" -ne 0 ]; then
     # Qwen 適応: idd-claude の stream `error_max_turns` 判定は exit code 分類に置換
-    # （53=max-turns / 55=max-tool-calls / 130=interrupted / *=error）。設計 Reviewer は
+    # （53=max-turns / 55=budget-exceeded / 130=interrupted / *=error）。設計 Reviewer は
     # 単発判定で拡張リトライを持たないため、いずれの非ゼロ終了も rc=1（pending 据え置き）に
     # 集約する（呼び出し元が次サイクルで再試行）。status を観測ログに残す。
     local status

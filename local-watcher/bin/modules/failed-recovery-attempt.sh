@@ -7,7 +7,7 @@
 #      $LABEL_FAILED）、`rs_set_result "claude-failed"` → `rs_set_result "qwen-failed"`
 #      （run-summary.sh の idd-qwen 契約と一致）、内部 var `claude_rc` → `qwen_rc`。
 #   2. exit code 由来の分類統合（Issue #53）: qwen 通常失敗経路の結果コメント / ログに
-#      `qwen_classify_exit_code`（core_utils.sh）由来の status（53=max-turns / 55=max-tool-calls
+#      `qwen_classify_exit_code`（core_utils.sh）由来の status（53=max-turns / 55=budget-exceeded
 #      / error）を付し、53/55 検出時は上限緩和での再試行を推奨する運用ヒントを出す。
 #   3. quota 99 sentinel 構造温存（fr_run_recovery_attempt の rc=99 分岐）。
 #
@@ -881,7 +881,7 @@ fr_run_recovery_attempt() {
     fr_warn "fr_run_recovery_attempt: 通常失敗時の fr_save_state 失敗 ${kind}=#${number}"
   fi
   # Qwen 適応（Issue #53）: exit code 由来の分類を結果コメント / ログに反映する。
-  # 53=ターン上限 / 55=ツールコール上限 は「実質作業を行った上でリソース上限に達した」
+  # 53=ターン上限 / 55=budget 上限（tool call / wall-time）は「実質作業を行った上でリソース上限に達した」
   # 決定的シグナルであり、上限緩和での再試行を推奨する運用ヒントを付す（リトライ可否判定
   # の堅牢化 / strategy.md §4）。qwen_classify_exit_code は core_utils.sh（REQUIRED）。
   local qwen_status="error"
@@ -891,7 +891,7 @@ fr_run_recovery_attempt() {
   local retry_hint=""
   case "$qwen_status" in
     max-turns)      retry_hint=$'\n\nexit code 53（ターン上限）を検出しました。FAILED_RECOVERY_MAX_TURNS を増やしての再試行を推奨します。' ;;
-    max-tool-calls) retry_hint=$'\n\nexit code 55（ツールコール上限）を検出しました。ツールコール上限の緩和での再試行を推奨します。' ;;
+    budget-exceeded) retry_hint=$'\n\nexit code 55（budget 上限 / --max-wall-time または --max-tool-calls 到達）を検出しました。FAILED_RECOVERY_WALL_TIME の緩和での再試行を推奨します。' ;;
   esac
   local failure_body
   failure_body=$(printf 'Failed Recovery Processor (#359): 修正試行が失敗しました（通算 %s 回目 / 上限 %s / qwen rc=%s status=%s）。\n\nqwen-failed ラベルは据え置きます。次サイクルで再試行されます（上限到達時は手動レビューへエスカレーション）。%s' \
