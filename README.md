@@ -73,8 +73,10 @@ idd-qwen/
 │       │   ├── feature.yml          # 自動開発用 Issue テンプレート
 │       │   ├── bug-report.yml       # 不具合報告用 Issue テンプレート
 │       │   └── config.yml
-│       └── scripts/
-│           └── idd-qwen-labels.sh   # ラベル一括作成スクリプト（冪等）
+│       ├── scripts/
+│       │   └── idd-qwen-labels.sh   # ラベル一括作成スクリプト（冪等）
+│       └── workflows/
+│           └── issue-to-pr.yml      # GitHub Actions 実行モード（既定無効 / opt-in）
 │
 └── local-watcher/                   # ローカル PC に配置するファイル
     ├── bin/
@@ -220,8 +222,11 @@ export OPENAI_MODEL="<model-id>"
 
 ### Local watcher 方式
 
-idd-qwen は現時点で **ローカル watcher 方式のみ**をサポートする（GitHub Actions 経由の実行
-ワークフローは idd-qwen ではまだ移植されていない。移植され次第 `install.sh` が自動配布する）。
+idd-qwen の主経路は **ローカル watcher 方式**（本節）。代替として GitHub Actions 実行モード
+（`repo-template/.github/workflows/issue-to-pr.yml`、既定無効・repository variable
+`IDD_QWEN_USE_ACTIONS=true` で opt-in）も同梱される。Actions 版は Triage / Reviewer Gate /
+opt-in processor 群を持たない簡易パイプラインのため、フル機能は local watcher を推奨
+（詳細は「Step 3-B. GitHub Actions をセットアップ（代替）」節）。
 
 - 常時稼働可能な macOS / Linux / WSL マシン
 - 上記「認証設定」のいずれかが解決済みであること
@@ -876,6 +881,48 @@ grep 'token-usage: issue=' $HOME/.qwen-issue-watcher/cron.log
 制約: stream-json を使わない stage（Triage）と、`qwen_run_stage` を経由しない qwen
 呼び出し（PR Iteration / auto-rebase）は計測対象外です（`result` 行が無い stage は行を出力
 しません）。
+
+### Step 3-B. GitHub Actions をセットアップ（代替）
+
+ワークフローファイル `.github/workflows/issue-to-pr.yml` は **デフォルトで無効**です。
+repo 配置直後は何もしないので、ローカル watcher のみで運用する場合は **この Step 全体を
+スキップしてください**（ファイルが repo に残っていても問題ありません）。
+
+Actions 経由で自動開発を動かしたい場合のみ、以下を設定します。
+
+> **local watcher との機能差**: Actions 版は Issue イベント駆動の簡易パイプライン
+> （PM → (Architect) → Developer → PjM の 3 モード自動判別）のみで、Triage・Reviewer Gate・
+> per-task ループ・pr-iteration・auto-merge 等の watcher processor 群は動作しません。
+> また `IDD_QWEN_USE_ACTIONS` を設定しないことが local watcher との**二重起動防止**になります
+> （両方 ON にしないこと）。
+
+#### 1. Repository variable で opt-in
+
+Settings → Secrets and variables → Actions → **Variables** タブ → "New repository variable"
+
+| 名前 | 値 | 意味 |
+|---|---|---|
+| `IDD_QWEN_USE_ACTIONS` | `true` | ワークフロー発火を許可（`true` 厳密一致。未設定 / それ以外は job skip） |
+| `IDD_QWEN_BASE_BRANCH` | `develop` 等 | base ブランチを切替（未設定時は `main`。詳細は「ブランチ運用と `BASE_BRANCH`」節） |
+| `OPENAI_BASE_URL` | エンドポイント URL | OpenAI 互換エンドポイント（Coding Plan の場合は専用エンドポイント） |
+| `OPENAI_MODEL` | モデル ID | 未設定時は `qwen3-coder-plus` |
+| `IDD_QWEN_CLI_VERSION` | 例 `0.19.8` | qwen-code CLI の npm バージョン固定（未設定時は `latest`。drift を避けたい場合は設定推奨） |
+
+#### 2. Secrets に認証情報を追加
+
+Settings → Secrets and variables → Actions → **Secrets** タブ
+
+- `OPENAI_API_KEY`（OpenAI 互換 API を使う場合）
+- または `BAILIAN_CODING_PLAN_API_KEY`（Alibaba Cloud Coding Plan の場合。
+  `issue-to-pr.yml` の該当 env 行のコメントアウトを外す）
+
+Qwen 適応の実装メモ: ホスト型 Action（idd-claude の `anthropics/claude-code-action` 相当）が
+存在しないため、workflow 内で `npm install -g @qwen-code/qwen-code` を実行し、
+`qwen -p ... --approval-mode yolo --max-session-turns 40 --max-wall-time 50m` のヘッドレス
+直接実行で置き換えています。429/529 は `QWEN_CODE_UNATTENDED_RETRY=1` で CLI 側がリトライ
+します。`GITHUB_TOKEN` で作成された PR は GitHub 仕様により他の workflow（CI 等）を発火させない
+ため、実装 PR に CI を回したい場合は PAT / GitHub App token を Secrets で渡して workflow の
+`GH_TOKEN` を差し替えてください。
 
 ---
 
@@ -1543,6 +1590,7 @@ idd-qwen は基本フロー（Triage → 実装 → PR 作成）以外の機能�
 | **Design Auto-Merge Processor**（設計 PR (head が `^qwen/issue-.*-design` パターン、draft でない、`mergeable=MERGEABLE`) に対し `gh pr merge --auto --squash --delete-branch` で **GitHub ネイティブの auto-merge** を有効化。必須 status checks (CI + `codex-review` + `qwen-review`) が全 green に到達した時点で GitHub 側が squash merge + branch 削除を実行する。watcher 自体は polling せず enable 呼び出しのみ。**`AUTO_MERGE_DESIGN_ENABLED=true` AND `FULL_AUTO_ENABLED=true`** の AND 二重 opt-in 配下。gate OFF 時は gh API 呼び出しゼロで本機能導入前と完全に等価。`mergeable=CONFLICTING` PR は既存 merge-queue / auto-rebase 経路に委譲し本 processor は触らない / `qwen-failed` / `needs-decisions` / `needs-iteration` / 既に auto-merge enabled 済み PR も skip（冪等）。impl PR (`^qwen/issue-.*-impl`) は head pattern により排他され本 processor は触らない。enable 失敗は WARN log を残しパイプライン継続（silent fail 禁止）。merge 後の `awaiting-design-review` ラベル除去は既存 Design Review Release Processor (#40) が引き続き担当） | `AUTO_MERGE_DESIGN_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo）はすべて OFF に正規化。さらに `FULL_AUTO_ENABLED=true` との AND 評価で双方 ON のときのみ enable | **前提**: `FULL_AUTO_ENABLED=true`（[#348 kill switch](#full-auto-kill-switch) との AND 評価）。**運用設定**: GitHub の repo 設定 → General → Pull Requests で **Allow auto-merge** を有効化、Branches → Branch protection rules で `codex-review` / `qwen-review` + CI を **Required status checks** に追加（PR Reviewer Commit Status Publishing で publish 済み）。`PR_REVIEWER_STATUS_CHECK_ENABLED=true` で codex-review / qwen-review が publish される（head pattern に関わらず設計 PR にも適用される）。推奨: `AUTO_MERGE_DESIGN_MAX_PRS`（既定 `10`）、`AUTO_MERGE_DESIGN_HEAD_PATTERN`（既定 `^qwen/issue-.*-design`）、`AUTO_MERGE_DESIGN_GIT_TIMEOUT`（既定 `60` 秒 / gh 呼び出しごとの timeout。#352 の `AUTO_MERGE_GIT_TIMEOUT` とは独立） | [Design Auto-Merge Processor (#354)](#design-auto-merge-processor-354) | #354 |
 | **Auto-Merge Disarm Processor**（arm 済み（`autoMergeRequest != null`）の open PR が、その後 `qwen-failed` / `needs-decisions` といった terminal ラベルへ遷移した場合に、`gh pr merge --disable-auto` で native auto-merge を取り消す。gate は arm 源（`AUTO_MERGE_ENABLED` / `AUTO_MERGE_DESIGN_ENABLED`）に相乗りするため新規 gate env を追加しない） | （gate 専用 env なし。arm 源に相乗り） | — | `FULL_AUTO_ENABLED=true` AND (`AUTO_MERGE_ENABLED=true` OR `AUTO_MERGE_DESIGN_ENABLED=true`) のときのみ動作 | 推奨: `AUTO_MERGE_DISARM_MAX_PRS`（既定 `10`）。timeout は既存 `AUTO_MERGE_GIT_TIMEOUT`（既定 `60`）を流用 | [Auto-Merge Disarm Processor (#434)](#auto-merge-disarm-processor-434) | #434 |
 | **Slack 通知 emitter**（自動 merge armed / 自動 merge merged 完了 / failed-recovery 終端 / needs-decisions 自動続行 / promote 完了 / impl 着手（qwen-pickup）といった人間が能動的に把握すべき重要イベントを Slack Incoming Webhook 経由で push 通知する補助的な観測チャネル。通常運用は `run-summary` + watcher ログで完結し、本機能は「Slack を見ていれば異常終端・自動マージ完了・実装着手に気付ける」程度の補助的可視化を担う。完全な opt-in（gate OFF 時は本機能導入前と完全に等価で gh / git API 呼び出しゼロ・curl 呼び出しゼロ・ラベル遷移ゼロ）。webhook URL は env 経由のみで受け取り、コードベース・ログ・テストフィクスチャに実値を残さない。通知失敗（HTTP 4xx/5xx / curl 非ゼロ exit / payload 整形失敗）はパイプライン本体に伝播せず WARN ログ 1 行のみ残す（fail-open）。payload には event 種別識別子・repo 識別子・Issue/PR 番号・GitHub URL・result status・detail（secret scrub 済）を含み、Slack Block Kit `section` ブロック + フォールバック `text` フィールドで構成される。secret scrub は GitHub token prefix（`ghp_` 等）/ Slack webhook URL / 32 桁以上連続英数字を `[REDACTED]` に置換する best-effort 防御。**通知対象イベント**: auto-merge armed（実装 PR / `result=armed`）/ auto-merge-design armed（設計 PR / `result=armed`）/ **auto-merge-merged**（実装 PR の実 merge 完了 / `SLACK_NOTIFY_MERGED_ENABLED=true` でのみ発火）/ **auto-merge-design-merged**（設計 PR の実 merge 完了 / 同上）/ failed-recovery 終端 3 種（recovered / max-attempts / no-progress）/ needs-decisions auto-continue 成功 / promote 完了 / qwen-pickup（impl 着手時のラベル付け替え成功）） | `SLACK_NOTIFY_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / 空文字 / `True` / `TRUE` / `1` / `on` / `yes` / typo / 前後空白付き）はすべて OFF に正規化（外部副作用ゼロで早期 return） | **必須**: `SLACK_WEBHOOK_URL`（Slack Incoming Webhook URL。secret 値。リポジトリにコミットしない。`SLACK_NOTIFY_ENABLED=true` かつ本 env が未設定 / 空のときは warn 1 行 + no-op で起動可）。推奨: `SLACK_NOTIFY_TIMEOUT`（秒。curl `--max-time` に渡す HTTP POST タイムアウト上限。既定 `5`。非数値 / 負数 / 空は既定 5 に正規化）。追加: `SLACK_NOTIFY_MERGED_ENABLED`（`=true` 厳密一致で auto-merge-merged / auto-merge-design-merged 通知を有効化。既定 `false` で未設定環境は本機能導入前と等価）、`AUTO_MERGE_MERGED_STATE_DIR`（pending state 配置先。既定 `$HOME/.qwen-issue-watcher/auto-merge-pending/<repo-slug>` / 通常変更不要）、`AUTO_MERGE_MERGED_MAX_CHECKS`（1 サイクルあたりの `gh pr view` 呼び出し上限。既定 `50`）、`AUTO_MERGE_MERGED_GH_TIMEOUT`（1 件あたりの gh タイムアウト秒。既定 `60`） | — | #370, #388, #390 |
+| **GitHub Actions 実行モード**（local watcher の代替実行基盤。Issue イベント駆動で PM → (Architect) → Developer → PjM の 3 モード（design / impl / impl-resume）自動判別パイプラインを GitHub Actions 上で実行する。Triage・Reviewer Gate・watcher processor 群は含まない簡易経路。qwen-code CLI を npm で導入しヘッドレス実行する） | `IDD_QWEN_USE_ACTIONS`（**GitHub Repository Variable。env var ではない**） | 未設定 = 無効 | Repository Variable に `true` を厳密一致で設定。未設定 / `true` 以外（`on` / `True` / `1` 等）はワークフロー発火を停止（job skip） | **必須**: Secrets `OPENAI_API_KEY`（または `BAILIAN_CODING_PLAN_API_KEY`）+ Variable `OPENAI_BASE_URL`。推奨: `OPENAI_MODEL`（既定 `qwen3-coder-plus`）、`IDD_QWEN_BASE_BRANCH`（既定 `main`）、`IDD_QWEN_CLI_VERSION`（既定 `latest`） | [Step 3-B. GitHub Actions をセットアップ（代替）](#step-3-b-github-actions-をセットアップ代替) | #93 |
 | **Full-Auto Kill Switch**（full-auto 系 processor の単一 kill switch。**AND セマンティクス**で個別 gate と並列に作用し、`FULL_AUTO_ENABLED=true` かつ個別 gate=true の場合のみ full-auto 系 processor が発火する二重 opt-in。不具合発生時に env 1 つで全 full-auto 挙動を即時 no-op に倒すための運用 knob。**現在の配線対象**は Dependency Auto-Unblock Sweep (#346) + Auto-Merge (#352) + Design Auto-Merge (#354) + Auto-Merge Disarm (#434) + PR Reviewer Commit Status (#349) + Failed Recovery (#359) + needs-decisions Auto-Continue (#362) + Auto Rebase Semantic Resolution (#366) の 8 系統。既存 opt-in 機能（merge-queue / auto-rebase / promote-pipeline / pr-iteration / pr-reviewer / security-review / design-review-release / stage-checkpoint / stage-a-verify / quota-aware / debugger / hooks）は **本フラグ配下に入れず** 個別 gate で独立制御を維持） | `FULL_AUTO_ENABLED` | `false` | `=true` 厳密一致のみ有効。それ以外（未設定 / `True` / `TRUE` / `1` / `on` / `False` / 空文字 / 前後空白付き / typo）はすべて OFF に正規化（外部副作用ゼロで早期 return + suppression ログ 1 行）。本機能導入前と完全に等価 | — | (本表の各 full-auto processor 行を参照) | #348 |
 
 > **idd-qwen での差分メモ**: `FULL_AUTO_ENABLED` の配下に置く processor は idd-claude 時点の
@@ -6762,9 +6810,9 @@ Developer エージェントの出力契約に「全完了」「全失敗」の�
 Reviewer を無駄起動し、Reviewer が DoD 未達成で機械 reject → redo で turn budget が
 爆発する従来の浪費パターンを構造的に排除します（移植元: idd-claude Issue #148）。
 
-> **注**: 本機能は **local watcher 経路のみで動作**します。idd-qwen は現時点で GitHub
-> Actions 経由のオーケストレーション（idd-claude の `issue-to-pr.yml` 相当）を移植して
-> おらず、`qwen-issue-watcher.sh` による local watcher 経路が唯一の実行経路です。
+> **注**: 本機能は **local watcher 経路のみで動作**します。GitHub Actions 実行モード
+> （`issue-to-pr.yml` / `IDD_QWEN_USE_ACTIONS=true` 配下）では status code の parse / 分岐は
+> 行われず、Developer が `STATUS: partial_*` を出力しても検出されません。
 
 ### 新規 status code の意味
 
@@ -7132,11 +7180,10 @@ Triage フェーズで出力される JSON の `needs_architect` フィールド
 `PM → Developer → PjM` の 1 PR 直行で進みます。`skip-triage` ラベルが付いた Issue は判定を
 スキップし `false` 扱い（＝ Architect なし）になります。
 
-> idd-qwen は現時点で GitHub Actions 経由のオーケストレーションを移植していないため、
-> idd-claude 版にある「GitHub Actions 版では Triage ステップを持たないため、PM が
-> requirements.md を書いた直後にオーケストレーター自身が同じ基準で Architect の要否を
-> 自己判定する」という代替経路は idd-qwen には存在しません（local watcher の Triage
-> ステップのみが判定を行います）。
+> GitHub Actions 実行モード（`issue-to-pr.yml`）は Triage ステップを持たないため、PM が
+> requirements.md を書いた直後に**オーケストレーター自身が上記と同じ基準で Architect の
+> 要否を自己判定**します（workflow の initial モード Step 2）。local watcher 経路では
+> Triage ステップが判定を行います。
 
 ### 設計 PR ゲート（2 PR フロー）
 
@@ -7691,10 +7738,11 @@ impl PR の有無で分岐します:
 フェーズ間の移行は認証設定を差し替えるだけで、サブエージェント定義・QWEN.md・Issue テンプレートは
 不変で再利用できる、という設計方針は idd-claude を踏襲しています。
 
-> **現状の制約**: 本表は idd-claude の戦略ドキュメントをそのまま踏襲した将来像であり、
-> idd-qwen の実装マイルストーン（M0〜M7）は **Phase 1（local watcher）のみ**を対象範囲と
-> しています。GitHub Actions 経由のオーケストレーション（Phase 2 / Phase 3）は idd-qwen
-> ではまだ実装・移植されておらず、必要になった時点で別途 Issue 化して追加移植する想定です。
+> **現状の制約**: GitHub Actions 経由のオーケストレーション（Phase 2 / Phase 3 の実行基盤）は
+> `issue-to-pr.yml` として移植済みです（#93 / 既定無効・`IDD_QWEN_USE_ACTIONS=true` で opt-in、
+> 詳細は「Step 3-B. GitHub Actions をセットアップ（代替）」節）。ただし Actions 版は Triage /
+> Reviewer Gate / watcher processor 群を含まない簡易パイプラインであり、watcher と同等の
+> フル機能化は必要になった時点で別途 Issue 化する想定です。
 > また Phase 3 の「エンタープライズ向け OpenAI 互換エンドポイント」は idd-claude 版の
 > Bedrock / Vertex AI OIDC 統合に相当する Qwen 側の確立された製品・機能を `docs/porting/`
 > 配下のドキュメントからは確認できなかったため、一般的な OpenAI 互換アーキテクチャの

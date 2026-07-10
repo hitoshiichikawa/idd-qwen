@@ -1225,8 +1225,9 @@ run_repo_install() {
     fi
   done
 
-  # GitHub Actions ワークフロー: idd-qwen では未移植（repo-template に不在）のため、
-  # 存在する場合のみ配置する（将来 workflow を移植したら install.sh 改修なしで配布される）。
+  # GitHub Actions ワークフロー（Actions 実行モード / Issue #93 で移植済み）。
+  # ワークフローは既定で無効（repository variable IDD_QWEN_USE_ACTIONS=true で opt-in）の
+  # ため、配置しても local watcher 運用には影響しない。
   if [ -f "$REPO_TEMPLATE_DIR/.github/workflows/issue-to-pr.yml" ]; then
     copy_template_file \
       "$REPO_TEMPLATE_DIR/.github/workflows/issue-to-pr.yml" \
@@ -1251,10 +1252,16 @@ run_repo_install() {
         （skip 時のメッセージが出た場合のみ手動 fallback してください。
          opt-out したい場合は --no-labels を付けて再実行）
      4. 実行基盤の選択:
-        - **ローカル watcher で回す**: このマシンに \`./install.sh --local\` で watcher を配置し、
-          cron / launchd から qwen-issue-watcher.sh を起動します（推奨・現行の唯一の実行経路）
-        - GitHub Actions 経由の実行ワークフローは idd-qwen では未移植です（repo-template に
-          .github/workflows/ は含まれません）。移植され次第、本 install.sh が自動配布します。
+        - **ローカル watcher で回す（推奨）**: このマシンに \`./install.sh --local\` で watcher を
+          配置し、cron / launchd から qwen-issue-watcher.sh を起動します
+          （.github/workflows/issue-to-pr.yml は repository variable 未設定なので
+           自動でスキップされます）
+        - **GitHub Actions で回す場合**:
+          a) Settings → Secrets and variables → Actions → **Variables** タブで
+             \`IDD_QWEN_USE_ACTIONS=true\` を追加
+          b) Secrets タブで \`OPENAI_API_KEY\`（または \`BAILIAN_CODING_PLAN_API_KEY\`）を追加し、
+             Variables タブで \`OPENAI_BASE_URL\` / \`OPENAI_MODEL\` を設定
+          c) 必要に応じて .github/workflows/issue-to-pr.yml の認証方式行を切り替え
      5. Branch protection（任意）:
           gh api -X PUT repos/<owner>/<repo>/branches/main/protection \\
             -f required_pull_request_reviews.required_approving_review_count=1 \\

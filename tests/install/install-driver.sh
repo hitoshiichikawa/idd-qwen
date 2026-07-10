@@ -180,6 +180,8 @@ echo "=== Part 2: --repo（template 配置）==="
   _assert_file "ISSUE_TEMPLATE/bug-report.yml 配置" "$repo2/.github/ISSUE_TEMPLATE/bug-report.yml"
   _assert_file "labels script 配置" "$repo2/.github/scripts/idd-qwen-labels.sh"
   _assert_exec "labels script は実行可能" "$repo2/.github/scripts/idd-qwen-labels.sh"
+  _assert_file "Actions workflow 配置 (#93)" "$repo2/.github/workflows/issue-to-pr.yml"
+  _assert_same "Actions workflow == template" "$repo2/.github/workflows/issue-to-pr.yml" "$_TEMPLATE/.github/workflows/issue-to-pr.yml"
   # 配布物完全性: .qwen/agents/*.md と .qwen/rules/*.md がすべて配置される
   for src in "$_TEMPLATE"/.qwen/agents/*.md; do
     [ -e "$src" ] || continue
